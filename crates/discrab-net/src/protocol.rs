@@ -223,15 +223,29 @@ impl FrameReassembler {
         let key = (header.kind as u8, header.stream_id);
 
         if let Some(&last_seq) = self.last_completed_seq.get(&key) {
-            if header.frame_seq <= last_seq && last_seq.wrapping_sub(header.frame_seq) < 10_000 {
+            let behind = last_seq.wrapping_sub(header.frame_seq);
+            let is_late_single_audio = header.kind == MediaKind::Audio
+                && header.frag_total == 1
+                && behind > 0
+                && behind <= 32;
+            if !is_late_single_audio && header.frame_seq <= last_seq && behind < 10_000 {
                 return None;
             }
         }
 
         if header.frag_total == 1 {
-            self.last_completed_seq.insert(key, header.frame_seq);
+            let should_advance = match self.last_completed_seq.get(&key) {
+                Some(&last_seq) => {
+                    header.frame_seq != last_seq
+                        && header.frame_seq.wrapping_sub(last_seq) < 10_000
+                }
+                None => true,
+            };
+            if should_advance {
+                self.last_completed_seq.insert(key, header.frame_seq);
+                self.prune_older(key, header.frame_seq);
+            }
             self.total_frames_completed += 1;
-            self.prune_older(key, header.frame_seq);
             return Some(ReassembledFrame {
                 kind: header.kind,
                 stream_id: header.stream_id,

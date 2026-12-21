@@ -7,7 +7,8 @@
 use crate::gpu_video::{paint_gpu_video_rect, GpuVideoRegistry};
 use crate::icons::{centered_action_button, icon_button, VectorIcon};
 use crate::state::{
-    ActiveDrawer, BroadcastSourceTab, DisCrabUiState, StreamDisplayItem, UiAction,
+    ease_out_cubic, ease_out_quart, ActiveDrawer, BroadcastSourceTab, DisCrabUiState,
+    StreamDisplayItem, UiAction,
 };
 use crate::theme::{with_alpha, ResolvedPalette};
 use crate::views::hotkey::{poll_hotkey_capture, HotkeyCaptureOutcome};
@@ -31,6 +32,18 @@ pub fn render_workspace(
     action_tx: &Sender<UiAction>,
     brand_logo: Option<&egui::TextureHandle>,
 ) {
+    let view_entering = state.anim.view_entering_room && state.anim.view_t < 0.999;
+    let topbar_ease = if view_entering {
+        ease_out_cubic((state.anim.view_t / 0.65).clamp(0.0, 1.0))
+    } else {
+        1.0
+    };
+    let stage_ease = if view_entering {
+        ease_out_quart(((state.anim.view_t - 0.08) / 0.86).clamp(0.0, 1.0))
+    } else {
+        1.0
+    };
+
     egui::TopBottomPanel::top("broadcast_controls_bar")
         .frame(
             Frame::new()
@@ -39,39 +52,147 @@ pub fn render_workspace(
                 .inner_margin(Margin::symmetric(12, 8)),
         )
         .show(ctx, |ui| {
-            render_simplified_top_bar(ui, state, registry, pal, action_tx);
+            if topbar_ease < 0.999 {
+                let (bar_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 32.0),
+                    egui::Sense::hover(),
+                );
+                let shifted = bar_rect.translate(Vec2::new(0.0, -(1.0 - topbar_ease) * 10.0));
+                let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(shifted));
+                child_ui.set_clip_rect(
+                    bar_rect
+                        .expand2(Vec2::new(4.0, 8.0))
+                        .intersect(ui.clip_rect()),
+                );
+                child_ui.multiply_opacity(topbar_ease);
+                render_simplified_top_bar(&mut child_ui, state, registry, pal, action_tx);
+            } else {
+                render_simplified_top_bar(ui, state, registry, pal, action_tx);
+            }
         });
 
-    if state.active_drawer != ActiveDrawer::None {
-        let default_w = match state.active_drawer {
-            ActiveDrawer::Broadcast => 372.0,
-            ActiveDrawer::Chat => 336.0,
-            ActiveDrawer::None => 340.0,
-        };
-        egui::SidePanel::right("workspace_right_drawer")
-            .resizable(true)
-            .default_width(default_w)
-            .min_width(300.0)
-            .max_width(480.0)
-            .frame(
-                Frame::new()
-                    .fill(pal.bg_secondary)
-                    .stroke(Stroke::new(1.0, pal.border_subtle))
-                    .inner_margin(Margin::same(12)),
-            )
-            .show(ctx, |ui| match state.active_drawer {
-                ActiveDrawer::Broadcast => {
-                    render_broadcast_drawer(ui, state, registry, pal, action_tx)
-                }
-                ActiveDrawer::Chat => render_chat_drawer(ui, state, pal, action_tx),
-                ActiveDrawer::None => {}
-            });
+    // Animated Right Drawer (Transmitir & Opcoes / Chat P2P): smooth slide-in, slide-out,
+    // width morph between tabs, and directional crossfade without squishing inner content.
+    let open_t = state.anim.drawer_open_t;
+    let open_ease = ease_out_cubic(open_t);
+    let tab_ease = ease_out_cubic(state.anim.drawer_tab_t);
+    let drawer_to_render = if state.active_drawer != ActiveDrawer::None {
+        state.active_drawer
+    } else {
+        state.anim.displayed_drawer
+    };
+    let show_drawer = drawer_to_render != ActiveDrawer::None && open_t > 0.001;
+
+    if show_drawer {
+        let target_w = state.anim.target_width_for(drawer_to_render);
+        let is_drawer_animating = (state.active_drawer != ActiveDrawer::None && open_t < 0.999)
+            || (state.active_drawer == ActiveDrawer::None && open_t > 0.001)
+            || (state.active_drawer != ActiveDrawer::None
+                && (state.anim.drawer_current_width - target_w).abs() > 0.5)
+            || state.anim.drawer_tab_t < 0.999;
+
+        if is_drawer_animating {
+            let animated_w = (state.anim.drawer_current_width * open_ease).max(1.0);
+            let border_alpha = (open_ease * 255.0).round().clamp(0.0, 255.0) as u8;
+            egui::SidePanel::right("workspace_right_drawer")
+                .resizable(false)
+                .exact_width(animated_w)
+                .frame(
+                    Frame::new()
+                        .fill(pal.bg_secondary)
+                        .stroke(Stroke::new(1.0, with_alpha(pal.border_subtle, border_alpha)))
+                        .inner_margin(Margin::ZERO),
+                )
+                .show(ctx, |ui| {
+                    let panel_rect = ui.max_rect();
+                    ui.set_min_size(panel_rect.size());
+
+                    let inner_w = (state.anim.drawer_current_width - 24.0).max(276.0);
+                    let inner_h = (panel_rect.height() - 24.0).max(60.0);
+                    let slide_x = (1.0 - open_ease) * 24.0
+                        + (1.0 - tab_ease) * 20.0 * state.anim.drawer_tab_dir;
+                    let inner_rect = egui::Rect::from_min_size(
+                        egui::pos2(panel_rect.left() + 12.0 + slide_x, panel_rect.top() + 12.0),
+                        Vec2::new(inner_w, inner_h),
+                    );
+
+                    let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
+                    child_ui.set_clip_rect(panel_rect.intersect(ui.clip_rect()));
+                    let content_alpha = (open_ease * (0.20 + 0.80 * tab_ease)).clamp(0.0, 1.0);
+                    child_ui.multiply_opacity(content_alpha);
+
+                    match drawer_to_render {
+                        ActiveDrawer::Broadcast => render_broadcast_drawer(
+                            &mut child_ui,
+                            state,
+                            registry,
+                            pal,
+                            action_tx,
+                        ),
+                        ActiveDrawer::Chat => {
+                            render_chat_drawer(&mut child_ui, state, pal, action_tx)
+                        }
+                        ActiveDrawer::None => {}
+                    }
+
+                    // Subtle accent edge gleam along the sliding border that dissolves as it settles
+                    let motion_intensity =
+                        ((1.0 - open_ease).max(1.0 - tab_ease)).clamp(0.0, 1.0);
+                    let gleam_alpha = (motion_intensity * open_ease * 190.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    if gleam_alpha > 0 {
+                        let edge_rect = egui::Rect::from_min_max(
+                            panel_rect.min,
+                            egui::pos2(panel_rect.left() + 2.0, panel_rect.bottom()),
+                        );
+                        ui.painter().rect_filled(
+                            edge_rect,
+                            CornerRadius::ZERO,
+                            with_alpha(pal.accent_primary, gleam_alpha),
+                        );
+                    }
+                });
+        } else {
+            let resp = egui::SidePanel::right("workspace_right_drawer")
+                .resizable(true)
+                .default_width(target_w)
+                .min_width(300.0)
+                .max_width(480.0)
+                .frame(
+                    Frame::new()
+                        .fill(pal.bg_secondary)
+                        .stroke(Stroke::new(1.0, pal.border_subtle))
+                        .inner_margin(Margin::same(12)),
+                )
+                .show(ctx, |ui| match drawer_to_render {
+                    ActiveDrawer::Broadcast => {
+                        render_broadcast_drawer(ui, state, registry, pal, action_tx)
+                    }
+                    ActiveDrawer::Chat => render_chat_drawer(ui, state, pal, action_tx),
+                    ActiveDrawer::None => {}
+                });
+            let actual_w = resp.response.rect.width();
+            if actual_w >= 300.0 {
+                state.anim.record_width(drawer_to_render, actual_w);
+            }
+        }
     }
 
     egui::CentralPanel::default()
         .frame(Frame::new().fill(pal.bg_primary).inner_margin(Margin::same(12)))
         .show(ctx, |ui| {
-            render_stream_grid(ui, state, registry, pal, action_tx, brand_logo);
+            if stage_ease < 0.999 {
+                let stage_rect = ui.available_rect_before_wrap();
+                ui.set_min_size(stage_rect.size());
+                let shifted = stage_rect.translate(Vec2::new(0.0, (1.0 - stage_ease) * 18.0));
+                let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(shifted));
+                child_ui.set_clip_rect(stage_rect.intersect(ui.clip_rect()));
+                child_ui.multiply_opacity(stage_ease);
+                render_stream_grid(&mut child_ui, state, registry, pal, action_tx, brand_logo);
+            } else {
+                render_stream_grid(ui, state, registry, pal, action_tx, brand_logo);
+            }
         });
 }
 
@@ -117,9 +238,9 @@ fn render_simplified_top_bar(
         .clicked()
         {
             if drawer_open {
-                state.active_drawer = ActiveDrawer::None;
+                state.set_active_drawer(ActiveDrawer::None);
             } else {
-                state.active_drawer = ActiveDrawer::Broadcast;
+                state.set_active_drawer(ActiveDrawer::Broadcast);
                 let _ = action_tx.send(UiAction::RefreshDevices);
             }
         }
@@ -172,8 +293,12 @@ fn render_simplified_top_bar(
         .on_hover_text("Configurar Qualidade, FPS, Audio, Anti-Tela Preta e Anti-Ping")
         .clicked()
         {
-            state.active_drawer = ActiveDrawer::Broadcast;
-            let _ = action_tx.send(UiAction::RefreshDevices);
+            if state.active_drawer == ActiveDrawer::Broadcast {
+                state.set_active_drawer(ActiveDrawer::None);
+            } else {
+                state.set_active_drawer(ActiveDrawer::Broadcast);
+                let _ = action_tx.send(UiAction::RefreshDevices);
+            }
         }
 
         // Compact live audio meter
@@ -251,10 +376,9 @@ fn render_simplified_top_bar(
             .clicked()
             {
                 if chat_active {
-                    state.active_drawer = ActiveDrawer::None;
+                    state.set_active_drawer(ActiveDrawer::None);
                 } else {
-                    state.active_drawer = ActiveDrawer::Chat;
-                    state.unread_chat_count = 0;
+                    state.set_active_drawer(ActiveDrawer::Chat);
                 }
             }
 
@@ -319,7 +443,7 @@ fn render_broadcast_drawer(
             )
             .clicked()
             {
-                state.active_drawer = ActiveDrawer::None;
+                state.set_active_drawer(ActiveDrawer::None);
             }
             if icon_button(
                 ui,
@@ -391,7 +515,10 @@ fn render_broadcast_drawer(
                                 )
                                 .clicked()
                                 {
-                                    state.broadcast_source_tab = tab;
+                                    if state.broadcast_source_tab != tab {
+                                        state.broadcast_source_tab = tab;
+                                        state.anim.trigger_source_tab();
+                                    }
                                     let _ = action_tx.send(UiAction::RefreshDevices);
                                 }
                             }
@@ -400,8 +527,14 @@ fn render_broadcast_drawer(
 
                 ui.add_space(8.0);
                 let inner_w = ui.available_width();
+                let source_ease = ease_out_cubic(state.anim.source_tab_t);
 
-                match state.broadcast_source_tab {
+                ui.scope(|ui| {
+                    if source_ease < 0.999 {
+                        ui.multiply_opacity(0.20 + 0.80 * source_ease);
+                        ui.add_space((1.0 - source_ease) * 5.0);
+                    }
+                    match state.broadcast_source_tab {
                     BroadcastSourceTab::Screen => {
                         if state.displays.is_empty() {
                             ui.label(
@@ -806,6 +939,7 @@ fn render_broadcast_drawer(
                         }
                     }
                 }
+                });
             });
 
             ui.add_space(10.0);
@@ -1555,7 +1689,7 @@ fn render_stream_grid(
                                 )
                                 .clicked()
                                 {
-                                    state.active_drawer = ActiveDrawer::Broadcast;
+                                    state.set_active_drawer(ActiveDrawer::Broadcast);
                                     let _ = action_tx.send(UiAction::RefreshDevices);
                                 }
 
@@ -2128,7 +2262,7 @@ fn render_chat_drawer(
             )
             .clicked()
             {
-                state.active_drawer = ActiveDrawer::None;
+                state.set_active_drawer(ActiveDrawer::None);
             }
         });
     });

@@ -2,7 +2,7 @@
 //! real DisCrab brand logo, 1-click clipboard invite paste, and favorite rooms.
 
 use crate::icons::{centered_action_button, icon_button, VectorIcon};
-use crate::state::{DisCrabUiState, LobbyTab, UiAction};
+use crate::state::{ease_out_cubic, ease_out_quart, DisCrabUiState, LobbyTab, UiAction};
 use crate::theme::{with_alpha, ResolvedPalette};
 use crossbeam_channel::Sender;
 use discrab_core::room::{parse_invite_text, RoomJoinSpec};
@@ -16,34 +16,52 @@ pub fn render_lobby(
     action_tx: &Sender<UiAction>,
     brand_logo: Option<&egui::TextureHandle>,
 ) {
+    let view_t = state.anim.view_t;
+    let hero_ease = ease_out_quart((view_t / 0.80).clamp(0.0, 1.0));
+    let card_ease = ease_out_quart(((view_t - 0.10) / 0.90).clamp(0.0, 1.0));
+    let recent_ease = ease_out_quart(((view_t - 0.18) / 0.82).clamp(0.0, 1.0));
+
+    if hero_ease < 0.999 {
+        ui.add_space((1.0 - hero_ease) * 14.0);
+    }
+
     // Brand hero header (clean logo directly on background — no stretched border box)
-    ui.vertical_centered(|ui| {
-        if let Some(tex) = brand_logo {
-            ui.add(egui::Image::new((tex.id(), Vec2::splat(58.0))));
-            ui.add_space(4.0);
+    ui.scope(|ui| {
+        if hero_ease < 0.999 {
+            ui.multiply_opacity(hero_ease);
         }
-        ui.label(
-            RichText::new("DisCrab V2")
-                .strong()
-                .size(21.0)
-                .color(pal.text_primary),
-        );
-        ui.label(
-            RichText::new("Streaming P2P nativo em Rust • Baixa latencia via GPU")
-                .size(11.0)
-                .color(pal.text_muted),
-        );
+        ui.vertical_centered(|ui| {
+            if let Some(tex) = brand_logo {
+                ui.add(egui::Image::new((tex.id(), Vec2::splat(58.0))));
+                ui.add_space(4.0);
+            }
+            ui.label(
+                RichText::new("DisCrab V2")
+                    .strong()
+                    .size(21.0)
+                    .color(pal.text_primary),
+            );
+            ui.label(
+                RichText::new("Streaming P2P nativo em Rust • Baixa latencia via GPU")
+                    .size(11.0)
+                    .color(pal.text_muted),
+            );
+        });
     });
 
-    ui.add_space(10.0);
+    ui.add_space(10.0 + (1.0 - card_ease) * 8.0);
 
     // Main Login Card
-    Frame::new()
-        .fill(pal.bg_secondary)
-        .stroke(Stroke::new(1.0, pal.border_subtle))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(14, 12))
-        .show(ui, |ui| {
+    ui.scope(|ui| {
+        if card_ease < 0.999 {
+            ui.multiply_opacity(card_ease);
+        }
+        Frame::new()
+            .fill(pal.bg_secondary)
+            .stroke(Stroke::new(1.0, pal.border_subtle))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(14, 12))
+            .show(ui, |ui| {
             let card_w = ui.available_width();
 
             // Nickname
@@ -122,7 +140,10 @@ pub fn render_lobby(
                         )
                         .clicked()
                         {
-                            state.lobby_tab = LobbyTab::FixedRoom;
+                            if state.lobby_tab != LobbyTab::FixedRoom {
+                                state.lobby_tab = LobbyTab::FixedRoom;
+                                state.anim.trigger_lobby_tab();
+                            }
                             state.lobby_error = None;
                         }
 
@@ -151,7 +172,10 @@ pub fn render_lobby(
                         )
                         .clicked()
                         {
-                            state.lobby_tab = LobbyTab::DirectTicket;
+                            if state.lobby_tab != LobbyTab::DirectTicket {
+                                state.lobby_tab = LobbyTab::DirectTicket;
+                                state.anim.trigger_lobby_tab();
+                            }
                             state.lobby_error = None;
                         }
                     });
@@ -159,7 +183,13 @@ pub fn render_lobby(
 
             ui.add_space(8.0);
 
-            match state.lobby_tab {
+            let tab_ease = ease_out_cubic(state.anim.lobby_tab_t);
+            ui.scope(|ui| {
+                if tab_ease < 0.999 {
+                    ui.multiply_opacity(0.18 + 0.82 * tab_ease);
+                    ui.add_space((1.0 - tab_ease) * 6.0);
+                }
+                match state.lobby_tab {
                 LobbyTab::FixedRoom => {
                     ui.label(
                         RichText::new("NOME DA SALA")
@@ -358,6 +388,7 @@ pub fn render_lobby(
                     }
                 }
             }
+            });
 
             if let Some(err) = &state.lobby_error {
                 ui.add_space(8.0);
@@ -371,16 +402,21 @@ pub fn render_lobby(
                     });
             }
         });
+    });
 
     // Saved Favorite Rooms (compact, internal scroll only if >2 rooms so window never scrolls)
     if !state.config.saved_rooms.is_empty() {
-        ui.add_space(8.0);
-        Frame::new()
-            .fill(pal.bg_secondary)
-            .stroke(Stroke::new(1.0, pal.border_subtle))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::symmetric(14, 10))
-            .show(ui, |ui| {
+        ui.add_space(8.0 + (1.0 - recent_ease) * 6.0);
+        ui.scope(|ui| {
+            if recent_ease < 0.999 {
+                ui.multiply_opacity(recent_ease);
+            }
+            Frame::new()
+                .fill(pal.bg_secondary)
+                .stroke(Stroke::new(1.0, pal.border_subtle))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
                 ui.label(
                     RichText::new("SALAS RECENTES (1 CLIQUE)")
                         .size(10.0)
@@ -448,18 +484,24 @@ pub fn render_lobby(
                     trigger_join_fixed_room(state, action_tx);
                 }
             });
+        });
     }
 
     ui.add_space(8.0);
-    ui.vertical_centered(|ui| {
-        ui.label(
-            RichText::new(format!(
-                "Overlay: {} • Conexao direta QUIC P2P",
-                state.overlay_hotkey.label()
-            ))
-            .size(10.5)
-            .color(pal.text_muted),
-        );
+    ui.scope(|ui| {
+        if recent_ease < 0.999 {
+            ui.multiply_opacity(recent_ease);
+        }
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Overlay: {} • Conexao direta QUIC P2P",
+                    state.overlay_hotkey.label()
+                ))
+                .size(10.5)
+                .color(pal.text_muted),
+            );
+        });
     });
 }
 

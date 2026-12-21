@@ -122,8 +122,8 @@ function runDisCrabV2RustWorkspaceTests(): void {
       v2Wasapi.includes('OnceLock') &&
       v2Wasapi.includes('((*op_vtable).Release)(async_op)') &&
       v2Wasapi.includes('THREAD_PRIORITY_ABOVE_NORMAL') &&
-      v2Wasapi.includes('sent_trailing_silence'),
-    'WASAPI Loopback V2 usa #[repr(C)] na struct COM, cache OnceLock, Release de async_op e supressão de silêncio'
+      v2Wasapi.includes('SILENCE_HANGOVER_FRAMES'),
+    'WASAPI Loopback V2 usa #[repr(C)] na struct COM, cache OnceLock, Release de async_op e supressão de silêncio com hangover'
   );
 
   const v2Config = fs.readFileSync('crates/discrab-core/src/config.rs', 'utf-8');
@@ -138,8 +138,11 @@ function runDisCrabV2RustWorkspaceTests(): void {
   assert(
     v2AudioEngine.includes('pub fn ensure_output_started(&self)') &&
       v2AudioEngine.includes('pub fn suspend_output(&self)') &&
+      v2AudioEngine.includes('StereoF32Resampler') &&
+      v2AudioEngine.includes('playout_rate') &&
+      v2AudioEngine.includes('append_plc_frame') &&
       v2ScreenCap.includes('if self.frame_tx.is_full()'),
-    'Motor de áudio cpal suspende quando ocioso e WGC descarta quadros se o encoder estiver ocupado'
+    'Motor de áudio cpal usa drift adaptativo, PLC, resampler sem deriva e suspende ocioso; WGC descarta quadros se ocupado'
   );
 
   const v2UiLib = fs.readFileSync('crates/discrab-ui/src/lib.rs', 'utf-8');
@@ -230,7 +233,8 @@ function runDisCrabV2RustWorkspaceTests(): void {
       v2ControllerRs.includes('Auto-rebuilt H.264 encoder') &&
       v2ControllerRs.includes('spawn_remote_decoder_worker') &&
       v2ControllerRs.includes('RecvError::Lagged') &&
-      v2ControllerRs.includes('resample_i16_stereo') &&
+      v2ControllerRs.includes('StereoF32Resampler') &&
+      v2ControllerRs.includes('pkt.frame_seq') &&
       v2AudioEngine.includes('output_sample_rate') &&
       v2AudioEngine.includes('stream_buf.priming'),
     'Correções de cor sRGB GPU, fluidez >720p (preview desacoplada + OpenH264 sem stall + sem upscale) e áudio sem travamentos validadas'

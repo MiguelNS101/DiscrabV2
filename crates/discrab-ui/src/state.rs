@@ -202,6 +202,197 @@ pub enum BroadcastSourceTab {
     CameraHdmi,
 }
 
+/// Smooth cubic ease-out curve (snappy start, velvety settle).
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+/// Smooth quartic ease-out curve for larger view transitions (Login <-> Workspace).
+pub fn ease_out_quart(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    let sq = inv * inv;
+    1.0 - sq * sq
+}
+
+/// Deterministic, zero-idle-cost GPU UI animation state for view & drawer transitions.
+pub struct UiAnimations {
+    // Login <-> Workspace transition
+    pub view_t: f32,
+    pub view_duration: f32,
+    pub view_entering_room: bool,
+
+    // Lobby segmented tab transition (Sala Fixa <-> Ticket)
+    pub lobby_tab_t: f32,
+
+    // Right Drawer (Transmitir & Opcoes / Chat P2P) slide, width morph & crossfade
+    pub displayed_drawer: ActiveDrawer,
+    pub drawer_open_t: f32,
+    pub drawer_delay: f32,
+    pub drawer_tab_t: f32,
+    pub drawer_tab_dir: f32,
+    pub broadcast_width: f32,
+    pub chat_width: f32,
+    pub drawer_current_width: f32,
+
+    // Broadcast source sub-tab transition (Tela / Janela / HDMI)
+    pub source_tab_t: f32,
+
+    pub last_tick: Instant,
+}
+
+impl UiAnimations {
+    pub fn new() -> Self {
+        Self {
+            view_t: 0.0,
+            view_duration: 0.28,
+            view_entering_room: false,
+            lobby_tab_t: 1.0,
+            displayed_drawer: ActiveDrawer::Chat,
+            drawer_open_t: 0.0,
+            drawer_delay: 0.0,
+            drawer_tab_t: 1.0,
+            drawer_tab_dir: 1.0,
+            broadcast_width: 372.0,
+            chat_width: 336.0,
+            drawer_current_width: 336.0,
+            source_tab_t: 1.0,
+            last_tick: Instant::now(),
+        }
+    }
+
+    pub fn target_width_for(&self, drawer: ActiveDrawer) -> f32 {
+        match drawer {
+            ActiveDrawer::Broadcast => self.broadcast_width,
+            ActiveDrawer::Chat => self.chat_width,
+            ActiveDrawer::None => self.drawer_current_width,
+        }
+    }
+
+    pub fn record_width(&mut self, drawer: ActiveDrawer, width: f32) {
+        let clamped = width.clamp(300.0, 480.0);
+        match drawer {
+            ActiveDrawer::Broadcast => self.broadcast_width = clamped,
+            ActiveDrawer::Chat => self.chat_width = clamped,
+            ActiveDrawer::None => {}
+        }
+        self.drawer_current_width = clamped;
+    }
+
+    pub fn trigger_enter_room(&mut self, active_drawer: ActiveDrawer) {
+        self.view_t = 0.0;
+        self.view_duration = 0.34;
+        self.view_entering_room = true;
+        self.displayed_drawer = active_drawer;
+        self.drawer_open_t = 0.0;
+        // Slight stagger so the main workspace reveals first, then the side drawer glides in
+        self.drawer_delay = if active_drawer != ActiveDrawer::None {
+            0.075
+        } else {
+            0.0
+        };
+        self.drawer_tab_t = 1.0;
+        self.drawer_current_width = self.target_width_for(active_drawer);
+        self.last_tick = Instant::now();
+    }
+
+    pub fn trigger_enter_lobby(&mut self) {
+        self.view_t = 0.0;
+        self.view_duration = 0.26;
+        self.view_entering_room = false;
+        self.drawer_open_t = 0.0;
+        self.drawer_delay = 0.0;
+        self.drawer_tab_t = 1.0;
+        self.last_tick = Instant::now();
+    }
+
+    pub fn trigger_lobby_tab(&mut self) {
+        self.lobby_tab_t = 0.0;
+        self.last_tick = Instant::now();
+    }
+
+    pub fn trigger_source_tab(&mut self) {
+        self.source_tab_t = 0.0;
+        self.last_tick = Instant::now();
+    }
+
+    /// Advances all UI animations by real elapsed time and returns `true` while any motion is active.
+    pub fn tick(&mut self, active_drawer: ActiveDrawer) -> bool {
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.last_tick)
+            .as_secs_f32()
+            .min(0.05);
+        self.last_tick = now;
+
+        if self.view_t < 1.0 {
+            self.view_t = (self.view_t + dt / self.view_duration.max(0.05)).min(1.0);
+        }
+        if self.lobby_tab_t < 1.0 {
+            self.lobby_tab_t = (self.lobby_tab_t + dt / 0.18).min(1.0);
+        }
+        if self.source_tab_t < 1.0 {
+            self.source_tab_t = (self.source_tab_t + dt / 0.16).min(1.0);
+        }
+        if self.drawer_tab_t < 1.0 {
+            self.drawer_tab_t = (self.drawer_tab_t + dt / 0.19).min(1.0);
+        }
+
+        if active_drawer != ActiveDrawer::None {
+            self.displayed_drawer = active_drawer;
+            if self.drawer_delay > 0.0 {
+                self.drawer_delay = (self.drawer_delay - dt).max(0.0);
+            } else if self.drawer_open_t < 1.0 {
+                self.drawer_open_t = (self.drawer_open_t + dt / 0.22).min(1.0);
+            }
+
+            let target_w = self.target_width_for(active_drawer);
+            let diff = target_w - self.drawer_current_width;
+            if diff.abs() <= 0.5 {
+                self.drawer_current_width = target_w;
+            } else {
+                let factor = 1.0 - (-20.0 * dt).exp();
+                self.drawer_current_width += diff * factor;
+            }
+        } else {
+            self.drawer_delay = 0.0;
+            if self.drawer_open_t > 0.0 {
+                self.drawer_open_t = (self.drawer_open_t - dt / 0.18).max(0.0);
+                if self.drawer_open_t <= 0.001 {
+                    self.drawer_open_t = 0.0;
+                    self.displayed_drawer = ActiveDrawer::None;
+                }
+            }
+        }
+
+        self.is_animating(active_drawer)
+    }
+
+    /// Returns `true` if any UI transition is currently in flight (including one started during this frame).
+    pub fn is_animating(&self, active_drawer: ActiveDrawer) -> bool {
+        let target_w = self.target_width_for(active_drawer);
+        let drawer_opening = active_drawer != ActiveDrawer::None
+            && (self.drawer_open_t < 0.999 || self.drawer_delay > 0.0);
+        let drawer_closing = active_drawer == ActiveDrawer::None && self.drawer_open_t > 0.001;
+        let drawer_morphing = active_drawer != ActiveDrawer::None
+            && (self.drawer_current_width - target_w).abs() > 0.5;
+
+        self.view_t < 0.999
+            || self.lobby_tab_t < 0.999
+            || self.source_tab_t < 0.999
+            || self.drawer_tab_t < 0.999
+            || drawer_opening
+            || drawer_closing
+            || drawer_morphing
+    }
+}
+
+impl Default for UiAnimations {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StreamDisplayItem {
     pub stream_id: StreamId,
@@ -296,6 +487,7 @@ pub struct DisCrabUiState {
 
     // Drawers & Modals
     pub active_drawer: ActiveDrawer,
+    pub anim: UiAnimations,
     pub show_theme_modal: bool,
     pub show_peer_health_modal: bool,
     pub show_updater_modal: bool,
@@ -390,6 +582,7 @@ impl DisCrabUiState {
             selected_kaomoji_cat: 0,
             unread_chat_count: 0,
             active_drawer: ActiveDrawer::Chat,
+            anim: UiAnimations::new(),
             show_theme_modal: false,
             show_peer_health_modal: false,
             show_updater_modal: false,
@@ -408,6 +601,45 @@ impl DisCrabUiState {
 
     pub fn flash(&mut self, msg: impl Into<String>) {
         self.status_flash = Some((msg.into(), Instant::now()));
+    }
+
+    /// Switches the right workspace drawer (`Broadcast` / `Chat` / `None`) with smooth slide & crossfade animation.
+    pub fn set_active_drawer(&mut self, next: ActiveDrawer) {
+        if next == self.active_drawer {
+            return;
+        }
+        let prev = self.active_drawer;
+        self.active_drawer = next;
+        self.anim.drawer_delay = 0.0;
+        self.anim.last_tick = Instant::now();
+
+        match (prev, next) {
+            (ActiveDrawer::None, target) => {
+                // Opening from closed: slide in cleanly without tab crossfade
+                self.anim.displayed_drawer = target;
+                self.anim.drawer_tab_t = 1.0;
+                if self.anim.drawer_open_t <= 0.001 {
+                    self.anim.drawer_current_width = self.anim.target_width_for(target);
+                }
+            }
+            (_, ActiveDrawer::None) => {
+                // Closing: keep `displayed_drawer` alive until `drawer_open_t` reaches 0.0
+            }
+            (old_tab, new_tab) => {
+                // Direct switch between Broadcast <-> Chat: crossfade + directional slide + width morph
+                let dir = match (old_tab, new_tab) {
+                    (ActiveDrawer::Broadcast, ActiveDrawer::Chat) => 1.0,
+                    _ => -1.0,
+                };
+                self.anim.displayed_drawer = new_tab;
+                self.anim.drawer_tab_t = 0.0;
+                self.anim.drawer_tab_dir = dir;
+            }
+        }
+
+        if next == ActiveDrawer::Chat {
+            self.unread_chat_count = 0;
+        }
     }
 
     /// Returns true when local self-preview GPU uploads should be paused (manual toggle or Alt+Tab into a game),
@@ -486,6 +718,7 @@ impl DisCrabUiState {
                     attachment: None,
                 });
                 self.flash(format!("Conectado a sala \"{room_name}\""));
+                self.anim.trigger_enter_room(self.active_drawer);
             }
             UiEvent::RoomLeft => {
                 self.in_room = false;
@@ -503,6 +736,7 @@ impl DisCrabUiState {
                 self.peer_count = 0;
                 self.chat_messages.clear();
                 self.unread_chat_count = 0;
+                self.anim.trigger_enter_lobby();
             }
             UiEvent::RoomError(err) => {
                 self.is_joining = false;
@@ -625,7 +859,10 @@ impl DisCrabUiState {
             }
             UiEvent::ExternalInviteReceived(raw) => {
                 self.ticket_input = raw;
-                self.lobby_tab = LobbyTab::DirectTicket;
+                if self.lobby_tab != LobbyTab::DirectTicket {
+                    self.lobby_tab = LobbyTab::DirectTicket;
+                    self.anim.trigger_lobby_tab();
+                }
                 self.flash("Convite recebido via link discrab://");
             }
             UiEvent::ShowToast { nickname, joined } => {

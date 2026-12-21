@@ -505,14 +505,18 @@ fn run_wasapi_capture_loop(
             .map_err(|e| format!("audio_client.Start falhou: {}", e))?;
 
         let bytes_per_frame = (channels as usize) * ((bits_per_sample as usize) / 8);
-        // ~30 ms audio batching reduces CPU wakeups and QUIC overhead without perceptible latency.
-        let batch_threshold_bytes = ((sample_rate as usize) / 33) * bytes_per_frame;
+        // Exact 20 ms batching (960 frames @ 48 kHz) matches the 20 ms encoder frame size 1:1,
+        // eliminating the 30ms-vs-20ms bursty packet cadence that previously starved jitter buffers.
+        let batch_threshold_bytes = ((sample_rate as usize) / 50).max(1) * bytes_per_frame;
         let mut accumulated = Vec::with_capacity(batch_threshold_bytes * 2);
         let mut batch_has_sound = false;
-        let mut sent_trailing_silence = true;
+        // Keep streaming digital silence for ~600 ms (30 x 20 ms frames) after sound stops so brief
+        // in-game pauses or dialog gaps never starve the remote jitter buffer or trigger re-priming cuts.
+        const SILENCE_HANGOVER_FRAMES: u32 = 30;
+        let mut silent_batches_sent: u32 = SILENCE_HANGOVER_FRAMES;
 
         while running.load(Ordering::SeqCst) {
-            let wait_res = WaitForSingleObject(event_handle, 30);
+            let wait_res = WaitForSingleObject(event_handle, 20);
             if wait_res == WAIT_OBJECT_0 {
                 loop {
                     let mut data_ptr: *mut u8 = ptr::null_mut();
@@ -545,13 +549,11 @@ fn run_wasapi_capture_loop(
                     }
                     let _ = capture_client.ReleaseBuffer(frames);
 
-                    if accumulated.len() >= batch_threshold_bytes {
-                        let packet_bytes = std::mem::replace(
-                            &mut accumulated,
-                            Vec::with_capacity(batch_threshold_bytes * 2),
-                        );
+                    while accumulated.len() >= batch_threshold_bytes {
+                        let rest = accumulated.split_off(batch_threshold_bytes);
+                        let packet_bytes = std::mem::replace(&mut accumulated, rest);
                         if batch_has_sound {
-                            sent_trailing_silence = false;
+                            silent_batches_sent = 0;
                             let _ = sender.send(PcmAudioPacket {
                                 pid,
                                 sample_rate,
@@ -559,9 +561,8 @@ fn run_wasapi_capture_loop(
                                 bits_per_sample,
                                 pcm_data: packet_bytes,
                             });
-                        } else if !sent_trailing_silence {
-                            // Emit one trailing zero batch so visualizers decay smoothly, then stay silent.
-                            sent_trailing_silence = true;
+                        } else if silent_batches_sent < SILENCE_HANGOVER_FRAMES {
+                            silent_batches_sent += 1;
                             let _ = sender.send(PcmAudioPacket {
                                 pid,
                                 sample_rate,
@@ -570,7 +571,9 @@ fn run_wasapi_capture_loop(
                                 pcm_data: packet_bytes,
                             });
                         }
-                        batch_has_sound = false;
+                        if accumulated.is_empty() {
+                            batch_has_sound = false;
+                        }
                     }
                 }
             }

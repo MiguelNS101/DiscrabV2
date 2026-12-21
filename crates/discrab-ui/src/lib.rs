@@ -8,8 +8,8 @@ pub mod views;
 
 use crate::gpu_video::{install_video_renderer, GpuVideoRegistry};
 use crate::icons::load_brand_logo_texture;
-use crate::state::{DisCrabUiState, UiAction, UiEvent};
-use crate::theme::apply_theme;
+use crate::state::{ease_out_cubic, DisCrabUiState, UiAction, UiEvent};
+use crate::theme::{apply_theme, with_alpha};
 use crate::views::lobby::{render_lobby, try_paste_invite_from_clipboard};
 use crate::views::modals::{
     render_peer_health_modal, render_popout_viewports, render_presence_toasts, render_theme_modal,
@@ -81,15 +81,47 @@ impl DisCrabApp {
     fn sync_window_layout(&mut self, ctx: &egui::Context) {
         if self.state.in_room != self.was_in_room {
             self.was_in_room = self.state.in_room;
+            let (outer_rect, monitor_size) = ctx.input(|i| {
+                let vp = i.viewport();
+                (vp.outer_rect, vp.monitor_size)
+            });
+            let target_size = if self.state.in_room {
+                Vec2::from(WORKSPACE_WINDOW_SIZE)
+            } else {
+                Vec2::from(LOBBY_WINDOW_SIZE)
+            };
+
             if self.state.in_room {
                 ctx.send_viewport_cmd(ViewportCommand::Resizable(true));
                 ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(860.0, 560.0)));
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::from(WORKSPACE_WINDOW_SIZE)));
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(target_size));
             } else {
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
-                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::from(LOBBY_WINDOW_SIZE)));
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::from(LOBBY_WINDOW_SIZE)));
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(target_size));
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(target_size));
                 ctx.send_viewport_cmd(ViewportCommand::Resizable(false));
+            }
+
+            // Re-center smoothly around the previous window center so Lobby <-> Workspace expands symmetrically
+            if let Some(prev) = outer_rect {
+                let center = prev.center();
+                let mut next_x = center.x - target_size.x * 0.5;
+                let mut next_y = center.y - target_size.y * 0.5;
+                if let Some(mon) = monitor_size {
+                    let on_primary = center.x >= 0.0
+                        && center.x <= mon.x
+                        && center.y >= 0.0
+                        && center.y <= mon.y;
+                    if on_primary {
+                        let max_x = (mon.x - target_size.x).max(0.0);
+                        let max_y = (mon.y - target_size.y).max(0.0);
+                        next_x = next_x.clamp(0.0, max_x);
+                        next_y = next_y.clamp(0.0, max_y);
+                    } else {
+                        next_y = next_y.max(0.0);
+                    }
+                }
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(next_x, next_y)));
             }
         }
     }
@@ -173,6 +205,7 @@ impl eframe::App for DisCrabApp {
             self.state.apply_event(evt);
         }
         self.state.prune_expired();
+        let _ = self.state.anim.tick(self.state.active_drawer);
 
         // 1.5 Track OS focus/minimize so we pause local self-preview GPU uploads on Alt+Tab into games
         let (focused, minimized) = ctx.input(|i| {
@@ -297,13 +330,60 @@ impl eframe::App for DisCrabApp {
         );
         render_presence_toasts(ctx, &self.state, &pal);
 
-        // 7. Smart adaptive repaint cadence — zero wasted GPU/CPU when idle or Alt+Tabbed into a game
+        // 6.5 Subtle View-Transition Crossfade Veil & Accent Sweep (masks OS resize cleanly)
+        if self.state.anim.view_t < 0.72 {
+            let progress = (self.state.anim.view_t / 0.72).clamp(0.0, 1.0);
+            let ease = ease_out_cubic(progress);
+            let screen = ctx.screen_rect();
+            let below_titlebar = egui::Rect::from_min_max(
+                egui::pos2(screen.left(), (screen.top() + 34.0).min(screen.bottom())),
+                screen.max,
+            );
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("discrab_view_transition_veil"),
+            ));
+
+            // Soft dissolving background veil (stronger on first frames, smoothly dissolves to 0)
+            let veil_alpha = ((1.0 - ease) * if self.state.anim.view_entering_room { 140.0 } else { 95.0 })
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            if veil_alpha > 0 {
+                painter.rect_filled(
+                    below_titlebar,
+                    CornerRadius::ZERO,
+                    with_alpha(pal.bg_primary, veil_alpha),
+                );
+            }
+
+            // Crisp expanding accent sweep hairline right below the titlebar
+            let line_alpha = ((1.0 - ease) * 210.0).round().clamp(0.0, 255.0) as u8;
+            if line_alpha > 0 {
+                let half_w = below_titlebar.width() * 0.5 * (0.18 + 0.82 * ease);
+                let cx = below_titlebar.center().x;
+                let line_rect = egui::Rect::from_min_max(
+                    egui::pos2(cx - half_w, below_titlebar.top()),
+                    egui::pos2(cx + half_w, below_titlebar.top() + 2.0),
+                );
+                painter.rect_filled(
+                    line_rect,
+                    CornerRadius::same(1),
+                    with_alpha(pal.accent_primary, line_alpha),
+                );
+            }
+        }
+
+        // 7. Smart adaptive repaint cadence — 120 Hz during UI transitions, zero wasted GPU when idle
+        let ui_animating = self.state.anim.is_animating(self.state.active_drawer);
         let has_popouts = !self.state.popout_streams.is_empty() || self.state.overlay_open;
         let has_remote_streams = self.state.streams.iter().any(|s| !s.is_local);
         let has_active_local_preview =
             !local_suppressed && self.state.streams.iter().any(|s| s.is_local && !s.view.paused);
 
-        let repaint_ms = if !self.state.in_room {
+        let repaint_ms = if ui_animating {
+            // Smooth 120 FPS only while Login <-> Workspace or Drawer/Tab animation is in motion
+            8
+        } else if !self.state.in_room {
             // Lobby idle: 2 Hz background poll (instant wakeup on mouse/keyboard)
             500
         } else if self.state.streams.is_empty() {

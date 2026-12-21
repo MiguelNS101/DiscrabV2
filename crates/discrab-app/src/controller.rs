@@ -7,8 +7,8 @@ use discrab_core::types::{
     AudioSourceMode, StreamDescriptor, StreamId, StreamSourceKind,
 };
 use discrab_media::audio_engine::{
-    create_default_audio_codec, AudioEngine, PresenceSoundKind, AUDIO_FRAME_INTERLEAVED,
-    AUDIO_SAMPLE_RATE,
+    create_default_audio_codec, AudioEngine, PresenceSoundKind, StereoF32Resampler,
+    AUDIO_FRAME_INTERLEAVED, AUDIO_SAMPLE_RATE,
 };
 use discrab_media::codec::{create_best_decoder, create_best_encoder, VideoEncoderConfig};
 use discrab_media::screen_capture::{
@@ -199,6 +199,8 @@ async fn run_controller(
         let reg_ref = registry.clone();
         tokio::spawn(async move {
             let mut codec = create_default_audio_codec();
+            let mut resampler = StereoF32Resampler::new();
+            let mut last_src_rate: u32 = 0;
             let mut pcm_accum: Vec<i16> = Vec::with_capacity(AUDIO_FRAME_INTERLEAVED * 2);
             let started = Instant::now();
 
@@ -211,6 +213,10 @@ async fn run_controller(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };
+                if pkt.sample_rate != last_src_rate {
+                    resampler = StereoF32Resampler::new();
+                    last_src_rate = pkt.sample_rate;
+                }
                 let raw_samples = convert_pcm_bytes_to_i16_stereo(
                     &pkt.pcm_data,
                     pkt.bits_per_sample,
@@ -220,12 +226,23 @@ async fn run_controller(
                     continue;
                 }
                 let samples = if pkt.sample_rate != AUDIO_SAMPLE_RATE && pkt.sample_rate > 0 {
-                    resample_i16_stereo(&raw_samples, pkt.sample_rate, AUDIO_SAMPLE_RATE)
+                    let pairs: Vec<(f32, f32)> = raw_samples
+                        .chunks_exact(2)
+                        .map(|c| (c[0] as f32 / 32768.0, c[1] as f32 / 32768.0))
+                        .collect();
+                    let resampled =
+                        resampler.process_pairs(&pairs, pkt.sample_rate, AUDIO_SAMPLE_RATE);
+                    let mut out = Vec::with_capacity(resampled.len() * 2);
+                    for (l, r) in resampled {
+                        out.push((l.clamp(-1.0, 1.0) * 32767.0) as i16);
+                        out.push((r.clamp(-1.0, 1.0) * 32767.0) as i16);
+                    }
+                    out
                 } else {
                     raw_samples
                 };
-                audio_ref.update_local_pcm_bars(&samples);
-                reg_ref.set_local_audio_bars(audio_ref.local_spectrum_bars());
+                let bars = audio_ref.update_local_pcm_bars(&samples);
+                reg_ref.set_local_audio_bars(bars);
 
                 pcm_accum.extend_from_slice(&samples);
                 while pcm_accum.len() >= AUDIO_FRAME_INTERLEAVED {
@@ -371,11 +388,13 @@ async fn run_controller(
                                 let _ = tx.try_send((pkt.payload, ts));
                             }
                             MediaKind::Audio => {
-                                audio_ref.push_remote_encoded_audio(&sid, pkt.flags, &pkt.payload);
-                                reg_ref.set_stream_spectrum(
-                                    sid.clone(),
-                                    audio_ref.stream_spectrum_bars(&sid),
+                                let bars = audio_ref.push_remote_encoded_audio(
+                                    &sid,
+                                    pkt.frame_seq,
+                                    pkt.flags,
+                                    &pkt.payload,
                                 );
+                                reg_ref.set_stream_spectrum(sid, bars);
                             }
                         }
                     }
@@ -1175,27 +1194,6 @@ fn convert_pcm_bytes_to_i16_stereo(raw: &[u8], bits_per_sample: u16, channels: u
         }
         _ => Vec::new(),
     }
-}
-
-fn resample_i16_stereo(samples: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i16> {
-    if src_rate == dst_rate || src_rate == 0 || dst_rate == 0 || samples.len() < 2 {
-        return samples.to_vec();
-    }
-    let src_frames = samples.len() / 2;
-    let dst_frames = ((src_frames as u64 * dst_rate as u64) / src_rate as u64).max(1) as usize;
-    let mut out = Vec::with_capacity(dst_frames * 2);
-    let ratio = src_rate as f64 / dst_rate as f64;
-    for i in 0..dst_frames {
-        let pos = i as f64 * ratio;
-        let idx = (pos as usize).min(src_frames.saturating_sub(1));
-        let next = (idx + 1).min(src_frames.saturating_sub(1));
-        let frac = (pos - idx as f64) as f32;
-        let l = samples[idx * 2] as f32 * (1.0 - frac) + samples[next * 2] as f32 * frac;
-        let r = samples[idx * 2 + 1] as f32 * (1.0 - frac) + samples[next * 2 + 1] as f32 * frac;
-        out.push(l.clamp(-32768.0, 32767.0) as i16);
-        out.push(r.clamp(-32768.0, 32767.0) as i16);
-    }
-    out
 }
 
 fn open_path_in_os(path: &str) -> std::io::Result<()> {
