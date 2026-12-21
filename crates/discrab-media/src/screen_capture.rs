@@ -103,6 +103,7 @@ mod windows_impl {
 
     pub struct WgcScreenCaptureBackend;
 
+    #[derive(Clone)]
     struct WgcFlags {
         frame_tx: Sender<RawVideoFrame>,
         stop_flag: Arc<AtomicBool>,
@@ -176,6 +177,64 @@ mod windows_impl {
         }
     }
 
+    /// Starts WGC with progressive Windows 10 compatibility fallbacks:
+    /// 1) Requested cursor + `DrawBorderSettings::WithoutBorder` (Windows 11 / Win10 20348+)
+    /// 2) Requested cursor + `DrawBorderSettings::Default` (Windows 10 2004–22H2, builds 19041–19045)
+    /// 3) `CursorCaptureSettings::Default` + `DrawBorderSettings::Default` (Windows 10 1903/1909)
+    fn start_with_compat_fallback<F>(
+        capture_cursor: bool,
+        mut try_start: F,
+    ) -> Result<Box<dyn FnOnce() + Send>>
+    where
+        F: FnMut(CursorCaptureSettings, DrawBorderSettings) -> Result<Box<dyn FnOnce() + Send>>,
+    {
+        let preferred_cursor = || {
+            if capture_cursor {
+                CursorCaptureSettings::WithCursor
+            } else {
+                CursorCaptureSettings::WithoutCursor
+            }
+        };
+
+        let attempts = [
+            (
+                preferred_cursor(),
+                DrawBorderSettings::WithoutBorder,
+                "WithoutBorder",
+            ),
+            (
+                preferred_cursor(),
+                DrawBorderSettings::Default,
+                "BorderDefault",
+            ),
+            (
+                CursorCaptureSettings::Default,
+                DrawBorderSettings::Default,
+                "CursorAndBorderDefault",
+            ),
+        ];
+
+        let mut last_err = None;
+        for (idx, (cursor, border, label)) in attempts.into_iter().enumerate() {
+            match try_start(cursor, border) {
+                Ok(drop_hook) => {
+                    if idx > 0 {
+                        tracing::info!(
+                            "WGC capture started with Windows compatibility fallback ({label})"
+                        );
+                    }
+                    return Ok(drop_hook);
+                }
+                Err(err) => {
+                    tracing::warn!("WGC start attempt ({label}) failed: {err}");
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| anyhow!("WGC capture start failed")))
+    }
+
     impl ScreenCaptureBackend for WgcScreenCaptureBackend {
         fn enumerate_displays(&self) -> Result<Vec<DisplayDescriptor>> {
             let monitors = Monitor::enumerate()
@@ -213,12 +272,6 @@ mod windows_impl {
             let fps = config.target_fps.clamp(10, 144);
             // 15% headroom avoids beating against Windows DWM 60Hz vsync (16.3-16.9ms cadence).
             let min_frame_interval = Duration::from_secs_f64(0.85 / fps as f64);
-            let cursor = if config.capture_cursor {
-                CursorCaptureSettings::WithCursor
-            } else {
-                CursorCaptureSettings::WithoutCursor
-            };
-            let border = DrawBorderSettings::WithoutBorder;
             let flags = WgcFlags {
                 frame_tx,
                 stop_flag: stop_flag.clone(),
@@ -227,64 +280,73 @@ mod windows_impl {
 
             let drop_hook: Box<dyn FnOnce() + Send> = match config.target {
                 CaptureTarget::PrimaryMonitor => {
-                    let monitor = Monitor::primary()
-                        .map_err(|e| anyhow!("Monitor primario indisponivel: {e}"))?;
-                    let settings = Settings::new(
-                        monitor,
-                        cursor,
-                        border,
-                        SecondaryWindowSettings::Default,
-                        MinimumUpdateIntervalSettings::Default,
-                        DirtyRegionSettings::Default,
-                        ColorFormat::Rgba8,
-                        flags,
-                    );
-                    let control = WgcHandler::start_free_threaded(settings)
-                        .map_err(|e| anyhow!("WGC monitor start falhou: {e}"))?;
-                    Box::new(move || {
-                        let _ = control.stop();
-                    })
+                    start_with_compat_fallback(config.capture_cursor, |cursor, border| {
+                        stop_flag.store(false, Ordering::SeqCst);
+                        let monitor = Monitor::primary()
+                            .map_err(|e| anyhow!("Monitor primario indisponivel: {e}"))?;
+                        let settings = Settings::new(
+                            monitor,
+                            cursor,
+                            border,
+                            SecondaryWindowSettings::Default,
+                            MinimumUpdateIntervalSettings::Default,
+                            DirtyRegionSettings::Default,
+                            ColorFormat::Rgba8,
+                            flags.clone(),
+                        );
+                        let control = WgcHandler::start_free_threaded(settings)
+                            .map_err(|e| anyhow!("WGC monitor start falhou: {e}"))?;
+                        Ok(Box::new(move || {
+                            let _ = control.stop();
+                        }) as Box<dyn FnOnce() + Send>)
+                    })?
                 }
                 CaptureTarget::MonitorIndex(idx) => {
-                    let monitors = Monitor::enumerate()
-                        .map_err(|e| anyhow!("Falha ao listar monitores: {e}"))?;
-                    let monitor = monitors
-                        .into_iter()
-                        .nth(idx)
-                        .ok_or_else(|| anyhow!("Monitor #{idx} nao encontrado"))?;
-                    let settings = Settings::new(
-                        monitor,
-                        cursor,
-                        border,
-                        SecondaryWindowSettings::Default,
-                        MinimumUpdateIntervalSettings::Default,
-                        DirtyRegionSettings::Default,
-                        ColorFormat::Rgba8,
-                        flags,
-                    );
-                    let control = WgcHandler::start_free_threaded(settings)
-                        .map_err(|e| anyhow!("WGC monitor start falhou: {e}"))?;
-                    Box::new(move || {
-                        let _ = control.stop();
-                    })
+                    start_with_compat_fallback(config.capture_cursor, |cursor, border| {
+                        stop_flag.store(false, Ordering::SeqCst);
+                        let monitors = Monitor::enumerate()
+                            .map_err(|e| anyhow!("Falha ao listar monitores: {e}"))?;
+                        let monitor = monitors
+                            .into_iter()
+                            .nth(idx)
+                            .ok_or_else(|| anyhow!("Monitor #{idx} nao encontrado"))?;
+                        let settings = Settings::new(
+                            monitor,
+                            cursor,
+                            border,
+                            SecondaryWindowSettings::Default,
+                            MinimumUpdateIntervalSettings::Default,
+                            DirtyRegionSettings::Default,
+                            ColorFormat::Rgba8,
+                            flags.clone(),
+                        );
+                        let control = WgcHandler::start_free_threaded(settings)
+                            .map_err(|e| anyhow!("WGC monitor start falhou: {e}"))?;
+                        Ok(Box::new(move || {
+                            let _ = control.stop();
+                        }) as Box<dyn FnOnce() + Send>)
+                    })?
                 }
                 CaptureTarget::WindowHwnd(hwnd) => {
-                    let window = Window::from_raw_hwnd(hwnd as *mut std::ffi::c_void);
-                    let settings = Settings::new(
-                        window,
-                        cursor,
-                        border,
-                        SecondaryWindowSettings::Default,
-                        MinimumUpdateIntervalSettings::Default,
-                        DirtyRegionSettings::Default,
-                        ColorFormat::Rgba8,
-                        flags,
-                    );
-                    let control = WgcHandler::start_free_threaded(settings)
-                        .map_err(|e| anyhow!("WGC janela start falhou: {e}"))?;
-                    Box::new(move || {
-                        let _ = control.stop();
-                    })
+                    start_with_compat_fallback(config.capture_cursor, |cursor, border| {
+                        stop_flag.store(false, Ordering::SeqCst);
+                        let window = Window::from_raw_hwnd(hwnd as *mut std::ffi::c_void);
+                        let settings = Settings::new(
+                            window,
+                            cursor,
+                            border,
+                            SecondaryWindowSettings::Default,
+                            MinimumUpdateIntervalSettings::Default,
+                            DirtyRegionSettings::Default,
+                            ColorFormat::Rgba8,
+                            flags.clone(),
+                        );
+                        let control = WgcHandler::start_free_threaded(settings)
+                            .map_err(|e| anyhow!("WGC janela start falhou: {e}"))?;
+                        Ok(Box::new(move || {
+                            let _ = control.stop();
+                        }) as Box<dyn FnOnce() + Send>)
+                    })?
                 }
             };
 
