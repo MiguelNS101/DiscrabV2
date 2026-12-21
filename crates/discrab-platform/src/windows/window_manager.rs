@@ -271,17 +271,18 @@ pub fn assign_to_job_object() {
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
     };
     use windows::Win32::System::Threading::GetCurrentProcess;
 
+    // DisCrab V2 is a single pure-Rust binary with zero daemon child processes (no cloudflared.exe).
+    // Never set JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE here so spawned self-updater helpers and
+    // Anti-DRM browser windows always survive cleanly when DisCrab V2 exits.
     unsafe {
         if let Ok(job) = CreateJobObjectW(None, None) {
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-                | JOB_OBJECT_LIMIT_BREAKAWAY_OK
-                | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+            info.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
             if SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,

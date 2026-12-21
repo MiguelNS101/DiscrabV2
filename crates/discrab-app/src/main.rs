@@ -12,7 +12,10 @@ use discrab_core::config::UserConfig;
 use discrab_platform::single_instance::{
     spawn_single_instance_listener, try_forward_to_running_instance, SingleInstanceEvent,
 };
-use discrab_platform::updater::cleanup_old_executable;
+use discrab_platform::updater::{
+    cleanup_old_executable_with_extra, extract_cleanup_files_from_args,
+    run_native_apply_update_if_requested,
+};
 use discrab_platform::{create_platform_services, PlatformServices};
 use discrab_ui::gpu_video::GpuVideoRegistry;
 use discrab_ui::{DisCrabApp, LOBBY_WINDOW_SIZE};
@@ -21,6 +24,12 @@ use tokio::sync::mpsc;
 use tracing::info;
 
 fn main() -> eframe::Result<()> {
+    // 0. Native self-updater helper mode (`--apply-update` / `--apply-update-elevated`)
+    //    Must execute BEFORE single-instance, cleanup, or eframe window initialization.
+    if run_native_apply_update_if_requested() {
+        return Ok(());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -28,12 +37,13 @@ fn main() -> eframe::Result<()> {
         )
         .init();
 
-    // 1. Clean up `.old.exe` left behind after a self-update
-    cleanup_old_executable();
-
-    // 2. Single-instance forwarding & `discrab://` deep-link capture
+    // 1. Parse CLI args & clean up `.old.exe` / `.update.exe` left behind after a self-update
     let args: Vec<String> = std::env::args().skip(1).collect();
     let relaunched_after_update = args.iter().any(|arg| arg == "--updated");
+    let cleanup_files = extract_cleanup_files_from_args(&args);
+    cleanup_old_executable_with_extra(cleanup_files);
+
+    // 2. Single-instance forwarding & `discrab://` deep-link capture
     let initial_invite = args
         .iter()
         .find(|arg| arg.contains("discrab://") || arg.contains("DC2_"))

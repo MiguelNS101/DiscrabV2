@@ -80,6 +80,12 @@ function runDisCrabV2RustWorkspaceTests(): void {
   assert(
     v2CoreLib.includes('pub const FIXED_GITHUB_REPO: &str = "MiguelNS101/DiscrabV2";') &&
       rootCargo.includes('repository = "https://github.com/MiguelNS101/DiscrabV2"') &&
+      v2UpdaterRs.includes('pub fn run_native_apply_update_if_requested()') &&
+      v2UpdaterRs.includes('fn spawn_native_updater_helper(') &&
+      v2UpdaterRs.includes('fn wait_for_ready_handshake(') &&
+      v2UpdaterRs.includes('fn replace_executable_with_retries(') &&
+      v2UpdaterRs.includes('pub fn strip_unc_prefix(') &&
+      !v2UpdaterRs.includes('CREATE_NO_WINDOW | DETACHED_PROCESS') &&
       v2UpdaterRs.includes('apply_atomic_exe_swap') &&
       v2UpdaterRs.includes('build_windows_update_ps_script') &&
       v2UpdaterRs.includes('spawn_detached_windows_updater') &&
@@ -90,10 +96,11 @@ function runDisCrabV2RustWorkspaceTests(): void {
       v2UpdaterRs.includes('CREATE_BREAKAWAY_FROM_JOB') &&
       v2UpdaterRs.includes('-Verb RunAs') &&
       v2UpdaterRs.includes('FIXED_GITHUB_REPO') &&
+      v2MainAppRs.includes('run_native_apply_update_if_requested()') &&
       v2MainAppRs.includes('relaunched_after_update') &&
       v2SingleInstRs.includes('for _ in 0..20') &&
       v2ControllerRs.includes('disable_job_kill_on_close()'),
-    'Auto-updater V2 conectado a MiguelNS101/DiscrabV2 com script PowerShell UTF-8 BOM, fallback breakaway, validação de integridade e reinício --updated blindado'
+    'Auto-updater V2 100% nativo Rust (--apply-update + handshake READY + retry Defender + UAC nativo + fallback PowerShell sem flags conflitantes) validado'
   );
 
   const v2Workflow = fs.readFileSync('.github/workflows/build-exe.yml', 'utf-8');
