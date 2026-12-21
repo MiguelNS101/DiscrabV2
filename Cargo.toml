@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/discrab-core",
+    "crates/discrab-platform",
+    "crates/discrab-media",
+    "crates/discrab-net",
+    "crates/discrab-ui",
+    "crates/discrab-app",
+]
+default-members = ["crates/discrab-app"]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+authors = ["DisCrab Team"]
+license = "Apache-2.0"
+description = "DisCrab V2 — 100% Pure Rust P2P Desktop Streamer (eframe + wgpu + iroh + WASAPI + Media Foundation)"
+repository = "https://github.com/MiguelNS101/DiscrabV2"
+
+[workspace.dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+blake3 = "1.5"
+bytemuck = { version = "1.21", features = ["derive"] }
+bytes = "1.10"
+crossbeam-channel = "0.5"
+directories = "6.0"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+egui = "0.31"
+egui-wgpu = "0.31"
+futures-lite = "2.6"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+iroh = "0.35"
+iroh-gossip = "0.35"
+openh264 = "0.8"
+parking_lot = "0.12"
+postcard = { version = "1.1", features = ["alloc"] }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+rfd = "0.15"
+arboard = "3.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+cpal = "0.15"
+nokhwa = { version = "0.10", features = ["input-native"] }
+audiopus = "0.2"
+
+discrab-core = { path = "crates/discrab-core" }
+discrab-platform = { path = "crates/discrab-platform" }
+discrab-media = { path = "crates/discrab-media" }
+discrab-net = { path = "crates/discrab-net" }
+discrab-ui = { path = "crates/discrab-ui" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

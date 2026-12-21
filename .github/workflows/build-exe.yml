@@ -1,0 +1,223 @@
+name: Compilar & Publicar DisCrab V2 (Auto-Release Windows .exe)
+
+on:
+  push:
+    branches: [ "main", "master" ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Publicar Release automatica no GitHub com DisCrabV2-Portable.exe?'
+        required: true
+        type: boolean
+        default: true
+      release_tag:
+        description: 'Tag opcional da Release (ex: v2.0.1). Se vazio, usa a versao do Cargo.toml'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: discrab-v2-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  resolve-release:
+    name: 🏷️ Resolver Versao & Auto-Release
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      should_release: ${{ steps.meta.outputs.should_release }}
+
+    steps:
+      - name: 📥 Clonar Repositorio
+        uses: actions/checkout@v4
+
+      - name: 🔎 Determinar Versao e Tag da Release
+        id: meta
+        shell: bash
+        run: |
+          CARGO_VER=$(grep -m1 '^version = "' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')
+          if [ -z "$CARGO_VER" ]; then
+            CARGO_VER="2.0.0"
+          fi
+
+          INPUT_TAG="${{ github.event.inputs.release_tag }}"
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VER="${TAG#v}"
+          elif [ -n "$INPUT_TAG" ]; then
+            VER="${INPUT_TAG#v}"
+            TAG="v${VER}"
+          else
+            VER="$CARGO_VER"
+            TAG="v${VER}"
+          fi
+
+          SHOULD_RELEASE="false"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            SHOULD_RELEASE="true"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.event.inputs.create_release }}" = "true" ]; then
+            SHOULD_RELEASE="true"
+          fi
+
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "should_release=$SHOULD_RELEASE" >> "$GITHUB_OUTPUT"
+          echo "Versao resolvida: $VER | Tag: $TAG | Auto-Release: $SHOULD_RELEASE"
+
+  check-linux:
+    name: 🐧 Validar Traits Linux & Testes Unitarios (Rust)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 📥 Clonar Repositorio
+        uses: actions/checkout@v4
+
+      - name: 📦 Instalar Dependencias Linux (ALSA / X11 / Wayland / V4L2 / NASM)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libssl-dev \
+            libv4l-dev \
+            libclang-dev \
+            pkg-config \
+            nasm
+
+      - name: 🦀 Instalar Rust Toolchain (Stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: ⚡ Cache do Cargo (Linux)
+        uses: Swatinem/rust-cache@v2
+
+      - name: 🔍 Verificar Compilacao Cross-Platform (cargo check --workspace)
+        run: cargo check --workspace
+
+      - name: 🧪 Rodar Testes Unitarios Rust (Core, Protocolo QUIC, Codec, Updater)
+        run: cargo test --workspace --lib
+
+  build-windows:
+    name: 🪟 Compilar DisCrab V2 (.exe Portatil) Windows x64
+    needs: [resolve-release]
+    runs-on: windows-latest
+
+    steps:
+      - name: 📥 Clonar Repositorio
+        uses: actions/checkout@v4
+
+      - name: 🦀 Instalar Rust Toolchain (MSVC x64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: ⚙️ Instalar NASM (SIMD AVX2/SSE2 para OpenH264)
+        uses: ilammy/setup-nasm@v1
+
+      - name: ⚡ Cache do Cargo (Windows)
+        uses: Swatinem/rust-cache@v2
+
+      - name: 🔄 Sincronizar Versao do Binario com a Tag da Release
+        shell: pwsh
+        env:
+          TARGET_VER: ${{ needs.resolve-release.outputs.version }}
+        run: |
+          if ($env:TARGET_VER -match '^\d+\.\d+\.\d+') {
+            $cargoToml = Get-Content -Raw Cargo.toml
+            $updated = [regex]::Replace($cargoToml, '(?m)^version = "[^"]+"', "version = `"$($env:TARGET_VER)`"", 1)
+            Set-Content -Path Cargo.toml -Value $updated -NoNewline -Encoding UTF8
+            Write-Host "Versao em Cargo.toml sincronizada para $($env:TARGET_VER)"
+          }
+
+      - name: 🧪 Executar Testes Nativos Rust (Windows)
+        run: cargo test --workspace --lib
+
+      - name: 🚀 Compilar Executavel Unico Otimizado (LTO + Strip, Zero WebView2)
+        run: cargo build --release --bin discrab-v2
+
+      - name: 📂 Empacotar DisCrabV2-Portable.exe & SHA256
+        shell: pwsh
+        run: |
+          if (Test-Path "release_assets_windows") {
+            Remove-Item -Path "release_assets_windows" -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path release_assets_windows | Out-Null
+
+          $exePath = "target/release/discrab-v2.exe"
+          if (-not (Test-Path $exePath)) {
+            Write-Error "Executavel $exePath nao encontrado apos cargo build --release!"
+            exit 1
+          }
+
+          $destExe = "release_assets_windows/DisCrabV2-Portable.exe"
+          Copy-Item -Path $exePath -Destination $destExe -Force
+
+          $hash = (Get-FileHash -Path $destExe -Algorithm SHA256).Hash.ToLower()
+          "$hash  DisCrabV2-Portable.exe" | Set-Content -Path "release_assets_windows/SHA256SUMS.txt" -Encoding UTF8
+
+          $sizeMb = [Math]::Round((Get-Item $destExe).Length / 1MB, 2)
+          Write-Host "Binario DisCrabV2-Portable.exe gerado com sucesso! Tamanho: $sizeMb MB | SHA256: $hash"
+          Get-ChildItem -Path release_assets_windows
+
+      - name: 📤 Publicar Artefato Windows (.exe)
+        uses: actions/upload-artifact@v4
+        with:
+          name: DisCrabV2-Windows-Portable
+          path: release_assets_windows/
+          if-no-files-found: error
+
+  publish-release:
+    name: 🚀 Auto-Release DisCrab V2 no GitHub
+    needs: [resolve-release, check-linux, build-windows]
+    if: needs.resolve-release.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 📥 Baixar Binario Windows (.exe + SHA256)
+        uses: actions/download-artifact@v4
+        with:
+          name: DisCrabV2-Windows-Portable
+          path: release_assets/
+
+      - name: 📋 Conferir Assets da Release
+        run: |
+          ls -lh release_assets/
+          cat release_assets/SHA256SUMS.txt
+
+      - name: 🧹 Atualizar Assets se a Tag ja Existir
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ needs.resolve-release.outputs.tag }}
+        run: |
+          if gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            ASSETS=$(gh release view "$TARGET_TAG" --repo "${{ github.repository }}" --json assets --jq '.assets[].name')
+            for asset in $ASSETS; do
+              gh release delete-asset "$TARGET_TAG" "$asset" --repo "${{ github.repository }}" -y || true
+            done
+          fi
+
+      - name: 🏷️ Publicar ou Atualizar Auto-Release (Latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-release.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: DisCrab V2 (${{ needs.resolve-release.outputs.tag }})
+          files: |
+            release_assets/DisCrabV2-Portable.exe
+            release_assets/SHA256SUMS.txt
+          draft: false
+          prerelease: false
+          make_latest: true
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

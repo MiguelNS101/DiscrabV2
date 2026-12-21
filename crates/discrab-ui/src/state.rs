@@ -1,0 +1,663 @@
+//! Complete UI state model and bidirectional action/event channels between `discrab-ui` and the runtime.
+
+use discrab_core::bandwidth::NetworkBandwidthProfile;
+use discrab_core::color::VideoColorSettings;
+use discrab_core::config::UserConfig;
+use discrab_core::room::RoomJoinSpec;
+use discrab_core::types::{
+    AudioSourceMode, ChatMessage, OverlayBackdropSnapshot, OverlayHotkey, PeerHealth,
+    PresenceToast, StreamDescriptor, StreamFps, StreamId, StreamResolution, StreamViewState,
+    WindowItem,
+};
+use discrab_platform::updater::{UpdateCheckResult, UpdateProgress};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone)]
+pub struct DisplayOption {
+    pub index: usize,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CameraOption {
+    pub index: u32,
+    pub name: String,
+    pub is_capture_card: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioInputOption {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum UiAction {
+    JoinRoom {
+        spec: RoomJoinSpec,
+        nickname: String,
+    },
+    LeaveRoom,
+    SaveConfig(UserConfig),
+    RefreshDevices,
+    StartScreenBroadcast {
+        monitor_index: Option<usize>,
+        window_hwnd: Option<isize>,
+        window_pid: Option<u32>,
+        window_title: String,
+        resolution: StreamResolution,
+        fps: StreamFps,
+        capture_cursor: bool,
+        include_discord_audio: bool,
+    },
+    StopScreenBroadcast,
+    ToggleCameraBroadcast {
+        device_index: u32,
+        device_name: String,
+        is_capture_card: bool,
+        resolution: StreamResolution,
+        fps: StreamFps,
+    },
+    StopCameraBroadcast {
+        wire_stream_id: u16,
+    },
+    SetAudioMode {
+        mode: AudioSourceMode,
+        pids: Vec<u32>,
+        use_mic_input: bool,
+        mic_device_name: Option<String>,
+        include_discord_audio: bool,
+    },
+    SetBandwidthProfile {
+        profile: NetworkBandwidthProfile,
+        resolution: StreamResolution,
+        fps: StreamFps,
+    },
+    SetStreamVolume {
+        stream_id: StreamId,
+        volume: f32,
+        muted: bool,
+    },
+    RequestKeyframe {
+        peer_id: String,
+        wire_stream_id: u16,
+    },
+    SendChatText(String),
+    SendChatFile {
+        path: PathBuf,
+        file_name: String,
+        mime_type: String,
+    },
+    SendChatClipboardImage {
+        file_name: String,
+        mime_type: String,
+        bytes: Vec<u8>,
+    },
+    ToggleAntiBlackScreen {
+        active: bool,
+        hwnd: isize,
+    },
+    LaunchStreamingBrowser {
+        url: Option<String>,
+    },
+    CheckForUpdates,
+    InstallUpdate {
+        download_url: String,
+    },
+    OpenExternalPath(String),
+    SetLocalPreviewPaused(bool),
+    SetOverlayHotkey(OverlayHotkey),
+    ToggleOverlayManual,
+    StyleOverlayWindow {
+        reference_hwnd: Option<isize>,
+        monitor_rect: Option<[i32; 4]>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum UiEvent {
+    RoomJoined {
+        room_name: String,
+        password: String,
+        local_node_id: String,
+        shareable_ticket: String,
+        relay_url: Option<String>,
+    },
+    RoomLeft,
+    RoomError(String),
+    PeerConnected {
+        peer_id: String,
+        nickname: String,
+    },
+    PeerDisconnected {
+        peer_id: String,
+        nickname: String,
+    },
+    StreamAdded {
+        stream_id: StreamId,
+        descriptor: StreamDescriptor,
+        is_local: bool,
+    },
+    StreamRemoved {
+        stream_id: StreamId,
+    },
+    CameraBroadcastState {
+        device_index: u32,
+        wire_stream_id: Option<u16>,
+    },
+    ChatReceived(ChatMessage),
+    PeerHealthUpdated(Vec<PeerHealth>),
+    DevicesRefreshed {
+        windows: Vec<WindowItem>,
+        displays: Vec<DisplayOption>,
+        cameras: Vec<CameraOption>,
+        audio_inputs: Vec<AudioInputOption>,
+    },
+    EncoderInfoUpdated {
+        encoder_label: String,
+        target_bitrate_kbps: u32,
+    },
+    MemoryUsageUpdated(f64),
+    AntiBlackScreenStatus {
+        active: bool,
+        target_title: Option<String>,
+    },
+    UpdateCheckResult(Result<UpdateCheckResult, String>),
+    UpdateProgress(UpdateProgress),
+    ExternalInviteReceived(String),
+    ShowToast {
+        nickname: String,
+        joined: bool,
+    },
+    FlashMessage(String),
+    OverlayHotkeyPressed {
+        foreground_window: Option<WindowItem>,
+        backdrop: Option<OverlayBackdropSnapshot>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LobbyTab {
+    FixedRoom,
+    DirectTicket,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveDrawer {
+    None,
+    Broadcast,
+    Chat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BroadcastSourceTab {
+    Screen,
+    Window,
+    CameraHdmi,
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamDisplayItem {
+    pub stream_id: StreamId,
+    pub descriptor: StreamDescriptor,
+    pub is_local: bool,
+    pub view: StreamViewState,
+    pub color: VideoColorSettings,
+    pub show_color_panel: bool,
+}
+
+pub struct DisCrabUiState {
+    pub config: UserConfig,
+    pub always_on_top: bool,
+
+    // Lobby
+    pub lobby_tab: LobbyTab,
+    pub room_name_input: String,
+    pub room_password_input: String,
+    pub show_password: bool,
+    pub ticket_input: String,
+    pub is_joining: bool,
+    pub lobby_error: Option<String>,
+
+    // Active room
+    pub in_room: bool,
+    pub active_room_name: String,
+    pub active_room_password: String,
+    pub local_node_id: String,
+    pub shareable_ticket: String,
+    pub relay_url: Option<String>,
+    pub peer_count: usize,
+    pub peer_health: Vec<PeerHealth>,
+
+    // Broadcast settings
+    pub broadcast_source_tab: BroadcastSourceTab,
+    pub selected_resolution: StreamResolution,
+    pub selected_fps: StreamFps,
+    pub capture_cursor: bool,
+    pub screen_broadcast_active: bool,
+    pub selected_monitor_index: usize,
+    pub selected_window_hwnd: Option<isize>,
+    pub selected_window_pid: Option<u32>,
+    pub active_camera_streams: HashMap<u32, u16>,
+
+    // Audio / WASAPI
+    pub audio_mode: AudioSourceMode,
+    pub include_discord_audio: bool,
+    pub use_mic_input: bool,
+    pub selected_audio_pids: HashSet<u32>,
+    pub selected_mic_name: Option<String>,
+    pub audio_inputs: Vec<AudioInputOption>,
+
+    // Devices & Windows
+    pub windows: Vec<WindowItem>,
+    pub window_search: String,
+    pub displays: Vec<DisplayOption>,
+    pub cameras: Vec<CameraOption>,
+
+    // Anti-Tela Preta
+    pub anti_black_screen_active: bool,
+    pub anti_black_screen_target: Option<String>,
+
+    // Streams & Pop-Outs
+    pub streams: Vec<StreamDisplayItem>,
+    pub focused_stream_id: Option<StreamId>,
+    pub popout_streams: HashSet<StreamId>,
+    pub popout_always_on_top: HashMap<StreamId, bool>,
+
+    // Performance / zero-GPU background self-preview pause
+    pub main_window_focused: bool,
+    pub main_window_minimized: bool,
+    pub auto_pause_self_preview_bg: bool,
+    pub manual_pause_self_preview: bool,
+
+    // Gaming Overlay HUD
+    pub overlay_open: bool,
+    pub overlay_closing: bool,
+    pub overlay_anim_t: f32,
+    pub overlay_anim_last_tick: Instant,
+    pub overlay_hotkey: OverlayHotkey,
+    pub recording_overlay_hotkey: bool,
+    pub overlay_foreground_window: Option<WindowItem>,
+    pub overlay_backdrop_pending: Option<OverlayBackdropSnapshot>,
+    pub overlay_monitor_rect: Option<[i32; 4]>,
+
+    // Chat
+    pub chat_messages: Vec<ChatMessage>,
+    pub chat_input: String,
+    pub show_kaomoji_picker: bool,
+    pub selected_kaomoji_cat: usize,
+    pub unread_chat_count: usize,
+
+    // Drawers & Modals
+    pub active_drawer: ActiveDrawer,
+    pub show_theme_modal: bool,
+    pub show_peer_health_modal: bool,
+    pub show_updater_modal: bool,
+
+    // Telemetry
+    pub memory_mb: f64,
+    pub encoder_label: String,
+    pub target_bitrate_kbps: u32,
+    pub status_flash: Option<(String, Instant)>,
+
+    // Updater
+    pub update_info: Option<UpdateCheckResult>,
+    pub update_checking: bool,
+    pub update_error: Option<String>,
+    pub update_progress: Option<UpdateProgress>,
+
+    // Presence Toasts
+    pub toasts: Vec<(PresenceToast, Instant)>,
+    pub next_toast_id: u64,
+}
+
+impl DisCrabUiState {
+    pub fn new(config: UserConfig) -> Self {
+        let initial_res = config.resolution;
+        let initial_fps = config.fps;
+        let initial_audio = config.audio_source_mode;
+        let include_discord_audio = config.include_discord_audio;
+        let overlay_hotkey = config.overlay_hotkey;
+        let initial_room = config.last_room_name.clone();
+        let initial_pass = config.last_room_password.clone();
+        let capture_cursor = config.show_cursor_in_capture;
+
+        Self {
+            config,
+            always_on_top: false,
+            lobby_tab: LobbyTab::FixedRoom,
+            room_name_input: initial_room,
+            room_password_input: initial_pass,
+            show_password: false,
+            ticket_input: String::new(),
+            is_joining: false,
+            lobby_error: None,
+            in_room: false,
+            active_room_name: String::new(),
+            active_room_password: String::new(),
+            local_node_id: String::new(),
+            shareable_ticket: String::new(),
+            relay_url: None,
+            peer_count: 0,
+            peer_health: Vec::new(),
+            broadcast_source_tab: BroadcastSourceTab::Screen,
+            selected_resolution: initial_res,
+            selected_fps: initial_fps,
+            capture_cursor,
+            screen_broadcast_active: false,
+            selected_monitor_index: 0,
+            selected_window_hwnd: None,
+            selected_window_pid: None,
+            active_camera_streams: HashMap::new(),
+            audio_mode: initial_audio,
+            include_discord_audio,
+            use_mic_input: false,
+            selected_audio_pids: HashSet::new(),
+            selected_mic_name: None,
+            audio_inputs: Vec::new(),
+            windows: Vec::new(),
+            window_search: String::new(),
+            displays: Vec::new(),
+            cameras: Vec::new(),
+            anti_black_screen_active: false,
+            anti_black_screen_target: None,
+            streams: Vec::new(),
+            focused_stream_id: None,
+            popout_streams: HashSet::new(),
+            popout_always_on_top: HashMap::new(),
+            main_window_focused: true,
+            main_window_minimized: false,
+            auto_pause_self_preview_bg: true,
+            manual_pause_self_preview: false,
+            overlay_open: false,
+            overlay_closing: false,
+            overlay_anim_t: 0.0,
+            overlay_anim_last_tick: Instant::now(),
+            overlay_hotkey,
+            recording_overlay_hotkey: false,
+            overlay_foreground_window: None,
+            overlay_backdrop_pending: None,
+            overlay_monitor_rect: None,
+            chat_messages: Vec::new(),
+            chat_input: String::new(),
+            show_kaomoji_picker: false,
+            selected_kaomoji_cat: 0,
+            unread_chat_count: 0,
+            active_drawer: ActiveDrawer::Chat,
+            show_theme_modal: false,
+            show_peer_health_modal: false,
+            show_updater_modal: false,
+            memory_mb: 0.0,
+            encoder_label: "Media Foundation / OpenH264".into(),
+            target_bitrate_kbps: 6000,
+            status_flash: None,
+            update_info: None,
+            update_checking: false,
+            update_error: None,
+            update_progress: None,
+            toasts: Vec::new(),
+            next_toast_id: 1,
+        }
+    }
+
+    pub fn flash(&mut self, msg: impl Into<String>) {
+        self.status_flash = Some((msg.into(), Instant::now()));
+    }
+
+    /// Returns true when local self-preview GPU uploads should be paused (manual toggle or Alt+Tab into a game),
+    /// while keeping WGC capture + H.264 encode + P2P broadcast to friends 100% active.
+    pub fn is_local_preview_suppressed(&self) -> bool {
+        if self.manual_pause_self_preview {
+            return true;
+        }
+        if self.overlay_open {
+            return false;
+        }
+        let any_local_popout = self
+            .streams
+            .iter()
+            .any(|s| s.is_local && self.popout_streams.contains(&s.stream_id));
+        if any_local_popout {
+            return false;
+        }
+        self.auto_pause_self_preview_bg && (!self.main_window_focused || self.main_window_minimized)
+    }
+
+    pub fn push_toast(&mut self, nickname: impl Into<String>, joined: bool) {
+        let id = self.next_toast_id;
+        self.next_toast_id += 1;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.toasts.push((
+            PresenceToast {
+                id,
+                nickname: nickname.into(),
+                joined,
+                created_at_ms: now_ms,
+            },
+            Instant::now(),
+        ));
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+    }
+
+    pub fn prune_expired(&mut self) {
+        self.toasts.retain(|(_, created)| created.elapsed().as_secs() < 4);
+        if let Some((_, created)) = &self.status_flash {
+            if created.elapsed().as_secs() >= 4 {
+                self.status_flash = None;
+            }
+        }
+    }
+
+    pub fn apply_event(&mut self, evt: UiEvent) {
+        match evt {
+            UiEvent::RoomJoined {
+                room_name,
+                password,
+                local_node_id,
+                shareable_ticket,
+                relay_url,
+            } => {
+                self.is_joining = false;
+                self.in_room = true;
+                self.lobby_error = None;
+                self.active_room_name = room_name.clone();
+                self.active_room_password = password;
+                self.local_node_id = local_node_id;
+                self.shareable_ticket = shareable_ticket;
+                self.relay_url = relay_url;
+                self.chat_messages.push(ChatMessage {
+                    id: format!("sys-join-{}", self.next_toast_id),
+                    sender_id: "system".into(),
+                    sender_name: "DisCrab".into(),
+                    text: format!("Conectado a sala \"{room_name}\" via iroh QUIC P2P."),
+                    timestamp_unix_ms: 0,
+                    is_self: false,
+                    attachment: None,
+                });
+                self.flash(format!("Conectado a sala \"{room_name}\""));
+            }
+            UiEvent::RoomLeft => {
+                self.in_room = false;
+                self.is_joining = false;
+                self.overlay_open = false;
+                self.overlay_closing = false;
+                self.recording_overlay_hotkey = false;
+                self.overlay_anim_t = 0.0;
+                self.screen_broadcast_active = false;
+                self.active_camera_streams.clear();
+                self.streams.clear();
+                self.popout_streams.clear();
+                self.focused_stream_id = None;
+                self.peer_health.clear();
+                self.peer_count = 0;
+                self.chat_messages.clear();
+                self.unread_chat_count = 0;
+            }
+            UiEvent::RoomError(err) => {
+                self.is_joining = false;
+                self.lobby_error = Some(err.clone());
+                self.flash(err);
+            }
+            UiEvent::PeerConnected { nickname, .. } => {
+                self.peer_count += 1;
+                self.push_toast(nickname, true);
+            }
+            UiEvent::PeerDisconnected { nickname, .. } => {
+                self.peer_count = self.peer_count.saturating_sub(1);
+                self.push_toast(nickname, false);
+            }
+            UiEvent::StreamAdded {
+                stream_id,
+                descriptor,
+                is_local,
+            } => {
+                if is_local && descriptor.wire_stream_id == 1 {
+                    self.screen_broadcast_active = true;
+                }
+                let saved_color = self.config.get_color_settings(&stream_id);
+                if let Some(existing) = self.streams.iter_mut().find(|s| s.stream_id == stream_id) {
+                    existing.descriptor = descriptor;
+                    existing.is_local = is_local;
+                } else {
+                    self.streams.push(StreamDisplayItem {
+                        stream_id,
+                        descriptor,
+                        is_local,
+                        view: StreamViewState::default(),
+                        color: saved_color,
+                        show_color_panel: false,
+                    });
+                }
+            }
+            UiEvent::StreamRemoved { stream_id } => {
+                if stream_id == "local:1" {
+                    self.screen_broadcast_active = false;
+                }
+                if let Some(wid) = stream_id
+                    .strip_prefix("local:")
+                    .and_then(|s| s.parse::<u16>().ok())
+                {
+                    self.active_camera_streams.retain(|_, v| *v != wid);
+                }
+                self.streams.retain(|s| s.stream_id != stream_id);
+                self.popout_streams.remove(&stream_id);
+                if self.focused_stream_id.as_ref() == Some(&stream_id) {
+                    self.focused_stream_id = None;
+                }
+            }
+            UiEvent::CameraBroadcastState {
+                device_index,
+                wire_stream_id,
+            } => {
+                if let Some(wid) = wire_stream_id {
+                    self.active_camera_streams.insert(device_index, wid);
+                } else {
+                    self.active_camera_streams.remove(&device_index);
+                }
+            }
+            UiEvent::ChatReceived(msg) => {
+                if !msg.is_self && msg.sender_id != "system" && self.active_drawer != ActiveDrawer::Chat
+                {
+                    self.unread_chat_count += 1;
+                }
+                self.chat_messages.push(msg);
+                if self.chat_messages.len() > 250 {
+                    self.chat_messages.remove(0);
+                }
+            }
+            UiEvent::PeerHealthUpdated(list) => {
+                self.peer_count = list.len();
+                self.peer_health = list;
+            }
+            UiEvent::DevicesRefreshed {
+                windows,
+                displays,
+                cameras,
+                audio_inputs,
+            } => {
+                self.windows = windows;
+                self.displays = displays;
+                self.cameras = cameras;
+                self.audio_inputs = audio_inputs;
+            }
+            UiEvent::EncoderInfoUpdated {
+                encoder_label,
+                target_bitrate_kbps,
+            } => {
+                self.encoder_label = encoder_label;
+                self.target_bitrate_kbps = target_bitrate_kbps;
+            }
+            UiEvent::MemoryUsageUpdated(mb) => {
+                self.memory_mb = mb;
+            }
+            UiEvent::AntiBlackScreenStatus {
+                active,
+                target_title,
+            } => {
+                self.anti_black_screen_active = active;
+                self.anti_black_screen_target = target_title;
+            }
+            UiEvent::UpdateCheckResult(res) => {
+                self.update_checking = false;
+                match res {
+                    Ok(info) => {
+                        self.update_error = None;
+                        self.update_info = Some(info);
+                    }
+                    Err(e) => {
+                        self.update_error = Some(e);
+                    }
+                }
+            }
+            UiEvent::UpdateProgress(progress) => {
+                self.update_progress = Some(progress);
+            }
+            UiEvent::ExternalInviteReceived(raw) => {
+                self.ticket_input = raw;
+                self.lobby_tab = LobbyTab::DirectTicket;
+                self.flash("Convite recebido via link discrab://");
+            }
+            UiEvent::ShowToast { nickname, joined } => {
+                self.push_toast(nickname, joined);
+            }
+            UiEvent::FlashMessage(msg) => {
+                self.flash(msg);
+            }
+            UiEvent::OverlayHotkeyPressed {
+                foreground_window,
+                backdrop,
+            } => {
+                if !self.overlay_open {
+                    self.overlay_open = true;
+                    self.overlay_closing = false;
+                    self.overlay_anim_t = 0.0;
+                    self.overlay_anim_last_tick = Instant::now();
+                    if foreground_window.is_some() {
+                        self.overlay_foreground_window = foreground_window;
+                    }
+                    self.overlay_monitor_rect = backdrop.as_ref().map(|b| b.monitor_rect);
+                    self.overlay_backdrop_pending = backdrop;
+                } else if self.overlay_closing {
+                    // Interrupted fade-out: smoothly animate back in
+                    self.overlay_closing = false;
+                    self.overlay_anim_last_tick = Instant::now();
+                } else {
+                    // Smooth fade-out back to the game
+                    self.overlay_closing = true;
+                    self.overlay_anim_last_tick = Instant::now();
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,20 @@
+# Rust / DisCrab V2
+target/
+PRONTO_PARA_USAR/
+release_assets/
+release_assets_windows/
+*.exe
+*.pdb
+
+# Node / Web preview
+node_modules/
+build/
+dist/
+coverage/
+
+# OS & Logs
+.DS_Store
+Thumbs.db
+*.log
+.env*
+!.env.example

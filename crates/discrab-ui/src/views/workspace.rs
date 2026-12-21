@@ -1,0 +1,2395 @@
+//! Main Resizable Workspace view:
+//! - Simplified Top Bar (`Transmitir Tela` opens lateral popup + `Chat` + `Copiar Convite` + `Sair`)
+//! - Unified Lateral Broadcast Popup (Tela / Janela + auto audio / Camera & HDMI with Stop / Quality & FPS / Audio with default Discord exclusion / Anti-Tela Preta / Anti-Ping)
+//! - Clean 16:9 GPU StreamGrid with non-overlapping truncated headers and Stop buttons on local streams
+//! - Bottom-anchored P2P Chat + Kaomoji + Unlimited File Transfer drawer
+
+use crate::gpu_video::{paint_gpu_video_rect, GpuVideoRegistry};
+use crate::icons::{centered_action_button, icon_button, VectorIcon};
+use crate::state::{
+    ActiveDrawer, BroadcastSourceTab, DisCrabUiState, StreamDisplayItem, UiAction,
+};
+use crate::theme::{with_alpha, ResolvedPalette};
+use crate::views::hotkey::{poll_hotkey_capture, HotkeyCaptureOutcome};
+use crate::views::modals::render_inline_color_controls;
+use crate::views::titlebar::paint_audio_visualizer;
+use crossbeam_channel::Sender;
+use discrab_core::bandwidth::NetworkBandwidthProfile;
+use discrab_core::kaomoji::KAOMOJI_CATEGORIES;
+use discrab_core::room::{format_shareable_invite, format_shareable_invite_from_ticket};
+use discrab_core::types::{
+    AudioSourceMode, OverlayHotkey, StreamFps, StreamResolution, StreamSourceKind, WindowCategory,
+};
+use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
+use std::sync::Arc;
+
+pub fn render_workspace(
+    ctx: &egui::Context,
+    state: &mut DisCrabUiState,
+    registry: &Arc<GpuVideoRegistry>,
+    pal: &ResolvedPalette,
+    action_tx: &Sender<UiAction>,
+    brand_logo: Option<&egui::TextureHandle>,
+) {
+    egui::TopBottomPanel::top("broadcast_controls_bar")
+        .frame(
+            Frame::new()
+                .fill(pal.bg_secondary)
+                .stroke(Stroke::new(1.0, pal.border_subtle))
+                .inner_margin(Margin::symmetric(12, 8)),
+        )
+        .show(ctx, |ui| {
+            render_simplified_top_bar(ui, state, registry, pal, action_tx);
+        });
+
+    if state.active_drawer != ActiveDrawer::None {
+        let default_w = match state.active_drawer {
+            ActiveDrawer::Broadcast => 372.0,
+            ActiveDrawer::Chat => 336.0,
+            ActiveDrawer::None => 340.0,
+        };
+        egui::SidePanel::right("workspace_right_drawer")
+            .resizable(true)
+            .default_width(default_w)
+            .min_width(300.0)
+            .max_width(480.0)
+            .frame(
+                Frame::new()
+                    .fill(pal.bg_secondary)
+                    .stroke(Stroke::new(1.0, pal.border_subtle))
+                    .inner_margin(Margin::same(12)),
+            )
+            .show(ctx, |ui| match state.active_drawer {
+                ActiveDrawer::Broadcast => {
+                    render_broadcast_drawer(ui, state, registry, pal, action_tx)
+                }
+                ActiveDrawer::Chat => render_chat_drawer(ui, state, pal, action_tx),
+                ActiveDrawer::None => {}
+            });
+    }
+
+    egui::CentralPanel::default()
+        .frame(Frame::new().fill(pal.bg_primary).inner_margin(Margin::same(12)))
+        .show(ctx, |ui| {
+            render_stream_grid(ui, state, registry, pal, action_tx, brand_logo);
+        });
+}
+
+/// Ultra-clean simplified top bar: `Transmitir Tela` (opens lateral popup) + quick status + Chat + Invite + Leave.
+fn render_simplified_top_bar(
+    ui: &mut egui::Ui,
+    state: &mut DisCrabUiState,
+    registry: &Arc<GpuVideoRegistry>,
+    pal: &ResolvedPalette,
+    action_tx: &Sender<UiAction>,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+
+        let drawer_open = state.active_drawer == ActiveDrawer::Broadcast;
+        let any_broadcasting =
+            state.screen_broadcast_active || !state.active_camera_streams.is_empty();
+
+        let main_label = if any_broadcasting {
+            "Transmitindo"
+        } else {
+            "Transmitir Tela"
+        };
+        let main_fill = if any_broadcasting {
+            pal.success
+        } else if drawer_open {
+            with_alpha(pal.accent_primary, 220)
+        } else {
+            pal.accent_primary
+        };
+
+        if centered_action_button(
+            ui,
+            Some(VectorIcon::Monitor),
+            main_label,
+            main_fill,
+            main_fill,
+            Color32::WHITE,
+            Vec2::new(142.0, 32.0),
+            true,
+        )
+        .on_hover_text("Abrir painel lateral com Tela, Janela, Camera/HDMI, Qualidade, FPS, Audio, Anti-Tela Preta e Anti-Ping")
+        .clicked()
+        {
+            if drawer_open {
+                state.active_drawer = ActiveDrawer::None;
+            } else {
+                state.active_drawer = ActiveDrawer::Broadcast;
+                let _ = action_tx.send(UiAction::RefreshDevices);
+            }
+        }
+
+        // Quick 1-click Stop when screen/window broadcast is running
+        if state.screen_broadcast_active {
+            if centered_action_button(
+                ui,
+                Some(VectorIcon::Stop),
+                "Parar",
+                with_alpha(pal.danger, 36),
+                pal.danger,
+                pal.danger,
+                Vec2::new(82.0, 32.0),
+                true,
+            )
+            .on_hover_text("Encerrar transmissao de tela/janela")
+            .clicked()
+            {
+                state.screen_broadcast_active = false;
+                let _ = action_tx.send(UiAction::StopScreenBroadcast);
+            }
+        }
+
+        // Compact clickable quality/FPS summary pill + live local audio level
+        let summary = format!(
+            "{} • {} • {}",
+            state.selected_resolution.label(),
+            state.selected_fps.label(),
+            if state.include_discord_audio {
+                "c/ Discord"
+            } else {
+                "sem Discord"
+            }
+        );
+        if centered_action_button(
+            ui,
+            Some(VectorIcon::Sliders),
+            &summary,
+            pal.bg_tertiary,
+            if drawer_open {
+                pal.accent_primary
+            } else {
+                pal.border_subtle
+            },
+            pal.text_muted,
+            Vec2::new(205.0, 32.0),
+            true,
+        )
+        .on_hover_text("Configurar Qualidade, FPS, Audio, Anti-Tela Preta e Anti-Ping")
+        .clicked()
+        {
+            state.active_drawer = ActiveDrawer::Broadcast;
+            let _ = action_tx.send(UiAction::RefreshDevices);
+        }
+
+        // Compact live audio meter
+        let (viz_rect, _) = ui.allocate_exact_size(Vec2::new(58.0, 22.0), egui::Sense::hover());
+        paint_audio_visualizer(
+            ui.painter(),
+            viz_rect,
+            &registry.get_local_audio_bars(),
+            pal.accent_primary,
+            pal.success,
+        );
+
+        // Right-aligned essential controls
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+
+            if centered_action_button(
+                ui,
+                None,
+                "Sair",
+                with_alpha(pal.danger, 22),
+                with_alpha(pal.danger, 150),
+                pal.danger,
+                Vec2::new(62.0, 30.0),
+                true,
+            )
+            .clicked()
+            {
+                let _ = action_tx.send(UiAction::LeaveRoom);
+            }
+
+            if centered_action_button(
+                ui,
+                Some(VectorIcon::Link),
+                "Copiar Convite",
+                with_alpha(pal.accent_primary, 24),
+                pal.accent_primary,
+                pal.accent_primary,
+                Vec2::new(134.0, 30.0),
+                true,
+            )
+            .clicked()
+            {
+                copy_room_invite(state);
+            }
+
+            let chat_active = state.active_drawer == ActiveDrawer::Chat;
+            let chat_label = if state.unread_chat_count > 0 {
+                format!("Chat ({})", state.unread_chat_count)
+            } else {
+                "Chat".to_string()
+            };
+            if centered_action_button(
+                ui,
+                Some(VectorIcon::Chat),
+                &chat_label,
+                if chat_active {
+                    with_alpha(pal.accent_primary, 36)
+                } else {
+                    pal.bg_tertiary
+                },
+                if chat_active {
+                    pal.accent_primary
+                } else {
+                    pal.border_subtle
+                },
+                if chat_active {
+                    pal.accent_primary
+                } else {
+                    pal.text_primary
+                },
+                Vec2::new(88.0, 30.0),
+                true,
+            )
+            .clicked()
+            {
+                if chat_active {
+                    state.active_drawer = ActiveDrawer::None;
+                } else {
+                    state.active_drawer = ActiveDrawer::Chat;
+                    state.unread_chat_count = 0;
+                }
+            }
+
+            if centered_action_button(
+                ui,
+                Some(VectorIcon::Overlay),
+                "Overlay",
+                if state.overlay_open {
+                    with_alpha(pal.accent_secondary, 36)
+                } else {
+                    pal.bg_tertiary
+                },
+                if state.overlay_open {
+                    pal.accent_secondary
+                } else {
+                    pal.border_subtle
+                },
+                if state.overlay_open {
+                    pal.accent_secondary
+                } else {
+                    pal.text_primary
+                },
+                Vec2::new(92.0, 30.0),
+                true,
+            )
+            .on_hover_text(format!(
+                "Abrir/Fechar Modo Overlay por cima da tela ({})",
+                state.overlay_hotkey.label()
+            ))
+            .clicked()
+            {
+                let _ = action_tx.send(UiAction::ToggleOverlayManual);
+            }
+        });
+    });
+}
+
+/// Unified lateral Broadcast & Settings Popup opened by clicking `Transmitir Tela`.
+fn render_broadcast_drawer(
+    ui: &mut egui::Ui,
+    state: &mut DisCrabUiState,
+    registry: &Arc<GpuVideoRegistry>,
+    pal: &ResolvedPalette,
+    action_tx: &Sender<UiAction>,
+) {
+    // Drawer header
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Transmitir & Opcoes")
+                .strong()
+                .size(14.5)
+                .color(pal.text_primary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if icon_button(
+                ui,
+                VectorIcon::Close,
+                "Fechar painel",
+                pal.text_muted,
+                false,
+                Vec2::new(26.0, 26.0),
+            )
+            .clicked()
+            {
+                state.active_drawer = ActiveDrawer::None;
+            }
+            if icon_button(
+                ui,
+                VectorIcon::Refresh,
+                "Atualizar monitores, janelas e placas",
+                pal.accent_primary,
+                false,
+                Vec2::new(26.0, 26.0),
+            )
+            .clicked()
+            {
+                let _ = action_tx.send(UiAction::RefreshDevices);
+            }
+        });
+    });
+    ui.add_space(4.0);
+    ui.separator();
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let panel_w = ui.available_width();
+
+            // ---------------------------------------------------------------
+            // SECTION 1: Video Source (Tela / Janela / Camera & Placa HDMI)
+            // ---------------------------------------------------------------
+            section_card(ui, pal, "FONTE DE TRANSMISSAO", |ui| {
+                // Segmented source switcher
+                Frame::new()
+                    .fill(pal.bg_primary)
+                    .stroke(Stroke::new(1.0, pal.border_subtle))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(3))
+                    .show(ui, |ui| {
+                        let tab_w = (ui.available_width() - 8.0) / 3.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for (tab, icon, label) in [
+                                (BroadcastSourceTab::Screen, VectorIcon::Monitor, "Tela"),
+                                (BroadcastSourceTab::Window, VectorIcon::Window, "Janela"),
+                                (
+                                    BroadcastSourceTab::CameraHdmi,
+                                    VectorIcon::Camera,
+                                    "HDMI/Cam",
+                                ),
+                            ] {
+                                let sel = state.broadcast_source_tab == tab;
+                                if centered_action_button(
+                                    ui,
+                                    Some(icon),
+                                    label,
+                                    if sel {
+                                        with_alpha(pal.accent_primary, 40)
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    },
+                                    if sel {
+                                        pal.accent_primary
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    },
+                                    if sel {
+                                        pal.text_primary
+                                    } else {
+                                        pal.text_muted
+                                    },
+                                    Vec2::new(tab_w, 28.0),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    state.broadcast_source_tab = tab;
+                                    let _ = action_tx.send(UiAction::RefreshDevices);
+                                }
+                            }
+                        });
+                    });
+
+                ui.add_space(8.0);
+                let inner_w = ui.available_width();
+
+                match state.broadcast_source_tab {
+                    BroadcastSourceTab::Screen => {
+                        if state.displays.is_empty() {
+                            ui.label(
+                                RichText::new("Monitor Principal (padrao)")
+                                    .size(12.0)
+                                    .color(pal.text_muted),
+                            );
+                        } else {
+                            for d in &state.displays {
+                                let selected = state.selected_window_hwnd.is_none()
+                                    && state.selected_monitor_index == d.index;
+                                let label = format!(
+                                    "{}  ({}x{}){}",
+                                    d.name,
+                                    d.width,
+                                    d.height,
+                                    if d.is_primary { " • Principal" } else { "" }
+                                );
+                                if ui
+                                    .add_sized(
+                                        Vec2::new(inner_w, 28.0),
+                                        egui::SelectableLabel::new(selected, label),
+                                    )
+                                    .clicked()
+                                {
+                                    state.selected_monitor_index = d.index;
+                                    state.selected_window_hwnd = None;
+                                    state.selected_window_pid = None;
+                                }
+                            }
+                        }
+
+                        ui.add_space(4.0);
+                        if ui
+                            .checkbox(&mut state.capture_cursor, "Capturar cursor do mouse")
+                            .changed()
+                        {
+                            state.config.show_cursor_in_capture = state.capture_cursor;
+                            let _ = action_tx.send(UiAction::SaveConfig(state.config.clone()));
+                        }
+
+                        ui.add_space(8.0);
+                        let screen_title = state
+                            .displays
+                            .get(state.selected_monitor_index)
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| "Tela Principal".into());
+
+                        if state.screen_broadcast_active {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let half = (inner_w - 6.0) * 0.5;
+                                if centered_action_button(
+                                    ui,
+                                    Some(VectorIcon::Monitor),
+                                    "Trocar Tela",
+                                    with_alpha(pal.accent_primary, 32),
+                                    pal.accent_primary,
+                                    pal.accent_primary,
+                                    Vec2::new(half, 34.0),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    start_screen_or_window(
+                                        state,
+                                        action_tx,
+                                        Some(state.selected_monitor_index),
+                                        None,
+                                        None,
+                                        screen_title,
+                                    );
+                                }
+                                if centered_action_button(
+                                    ui,
+                                    Some(VectorIcon::Stop),
+                                    "Parar",
+                                    pal.danger,
+                                    pal.danger,
+                                    Color32::WHITE,
+                                    Vec2::new(half, 34.0),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    state.screen_broadcast_active = false;
+                                    let _ = action_tx.send(UiAction::StopScreenBroadcast);
+                                }
+                            });
+                        } else if centered_action_button(
+                            ui,
+                            Some(VectorIcon::Play),
+                            "Transmitir Tela Selecionada",
+                            pal.accent_primary,
+                            pal.accent_primary,
+                            Color32::WHITE,
+                            Vec2::new(inner_w, 36.0),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            start_screen_or_window(
+                                state,
+                                action_tx,
+                                Some(state.selected_monitor_index),
+                                None,
+                                None,
+                                screen_title,
+                            );
+                        }
+                    }
+
+                    BroadcastSourceTab::Window => {
+                        ui.label(
+                            RichText::new("Captura o video e isola automaticamente o audio da janela escolhida.")
+                                .size(11.0)
+                                .color(pal.text_muted),
+                        );
+                        ui.add_space(4.0);
+                        ui.add_sized(
+                            Vec2::new(inner_w, 28.0),
+                            egui::TextEdit::singleline(&mut state.window_search)
+                                .margin(Margin::symmetric(8, 5))
+                                .hint_text("Filtrar jogo ou aplicativo..."),
+                        );
+                        ui.add_space(6.0);
+
+                        let filter = state.window_search.to_lowercase();
+                        let include_discord = state.include_discord_audio;
+                        let mut picked_window: Option<(isize, u32, String)> = None;
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("window_capture_picker")
+                            .max_height(165.0)
+                            .show(ui, |ui| {
+                                let mut shown = 0usize;
+                                for win in &state.windows {
+                                    if !include_discord && win.is_discord() {
+                                        continue;
+                                    }
+                                    if !filter.is_empty()
+                                        && !win.title.to_lowercase().contains(&filter)
+                                        && !win.process_name.to_lowercase().contains(&filter)
+                                    {
+                                        continue;
+                                    }
+                                    shown += 1;
+                                    let is_sel = state.selected_window_hwnd == Some(win.hwnd);
+                                    let tag = match win.category {
+                                        WindowCategory::Game => "JOGO",
+                                        WindowCategory::Browser => "WEB",
+                                        WindowCategory::Media => "MIDIA",
+                                        WindowCategory::Chat => "CHAT",
+                                        WindowCategory::Other => "APP",
+                                    };
+                                    let label = format!("[{tag}] {} ({})", win.title, win.process_name);
+                                    let resp = ui.add(
+                                        egui::Button::new(
+                                            RichText::new(label)
+                                                .size(11.5)
+                                                .color(if is_sel {
+                                                    pal.accent_primary
+                                                } else {
+                                                    pal.text_primary
+                                                }),
+                                        )
+                                        .truncate()
+                                        .fill(if is_sel {
+                                            with_alpha(pal.accent_primary, 30)
+                                        } else {
+                                            pal.bg_tertiary
+                                        })
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            if is_sel {
+                                                pal.accent_primary
+                                            } else {
+                                                pal.border_subtle
+                                            },
+                                        ))
+                                        .min_size(Vec2::new(ui.available_width(), 26.0)),
+                                    );
+                                    if resp.clicked() {
+                                        picked_window = Some((
+                                            win.hwnd,
+                                            win.pid,
+                                            win.title.clone(),
+                                        ));
+                                    }
+                                }
+                                if shown == 0 {
+                                    ui.label(
+                                        RichText::new("Nenhuma janela encontrada. Clique em atualizar.")
+                                            .size(11.0)
+                                            .color(pal.text_muted),
+                                    );
+                                }
+                            });
+
+                        if let Some((hwnd, pid, _)) = picked_window {
+                            state.selected_window_hwnd = Some(hwnd);
+                            state.selected_window_pid = Some(pid);
+                            state.selected_audio_pids.clear();
+                            state.selected_audio_pids.insert(pid);
+                            state.audio_mode = AudioSourceMode::SelectedWindow;
+                            state.use_mic_input = false;
+                        }
+
+                        ui.add_space(8.0);
+                        let selected_win_info = state.selected_window_hwnd.and_then(|h| {
+                            state
+                                .windows
+                                .iter()
+                                .find(|w| w.hwnd == h)
+                                .map(|w| (w.hwnd, w.pid, w.title.clone()))
+                        });
+
+                        let can_start_win = selected_win_info.is_some();
+                        if state.screen_broadcast_active {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let half = (inner_w - 6.0) * 0.5;
+                                if centered_action_button(
+                                    ui,
+                                    Some(VectorIcon::Window),
+                                    "Transmitir Janela",
+                                    with_alpha(pal.accent_primary, 36),
+                                    pal.accent_primary,
+                                    pal.accent_primary,
+                                    Vec2::new(half, 34.0),
+                                    can_start_win,
+                                )
+                                .clicked()
+                                {
+                                    if let Some((hwnd, pid, title)) = selected_win_info {
+                                        start_screen_or_window(
+                                            state,
+                                            action_tx,
+                                            None,
+                                            Some(hwnd),
+                                            Some(pid),
+                                            title,
+                                        );
+                                    }
+                                }
+                                if centered_action_button(
+                                    ui,
+                                    Some(VectorIcon::Stop),
+                                    "Parar",
+                                    pal.danger,
+                                    pal.danger,
+                                    Color32::WHITE,
+                                    Vec2::new(half, 34.0),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    state.screen_broadcast_active = false;
+                                    let _ = action_tx.send(UiAction::StopScreenBroadcast);
+                                }
+                            });
+                        } else if centered_action_button(
+                            ui,
+                            Some(VectorIcon::Play),
+                            "Transmitir Janela (+ Audio)",
+                            if can_start_win {
+                                pal.accent_primary
+                            } else {
+                                pal.bg_tertiary
+                            },
+                            if can_start_win {
+                                pal.accent_primary
+                            } else {
+                                pal.border_subtle
+                            },
+                            Color32::WHITE,
+                            Vec2::new(inner_w, 36.0),
+                            can_start_win,
+                        )
+                        .clicked()
+                        {
+                            if let Some((hwnd, pid, title)) = selected_win_info {
+                                start_screen_or_window(
+                                    state,
+                                    action_tx,
+                                    None,
+                                    Some(hwnd),
+                                    Some(pid),
+                                    title,
+                                );
+                            }
+                        }
+                    }
+
+                    BroadcastSourceTab::CameraHdmi => {
+                        ui.label(
+                            RichText::new("Ative ou pare webcams e placas de captura USB/HDMI.")
+                                .size(11.0)
+                                .color(pal.text_muted),
+                        );
+                        ui.add_space(6.0);
+
+                        if state.cameras.is_empty() {
+                            ui.label(
+                                RichText::new("Nenhuma webcam ou placa HDMI detectada.")
+                                    .size(11.5)
+                                    .color(pal.text_muted),
+                            );
+                        } else {
+                            for cam in state.cameras.clone() {
+                                let active_sid = state.active_camera_streams.get(&cam.index).copied();
+                                Frame::new()
+                                    .fill(pal.bg_primary)
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if active_sid.is_some() {
+                                            pal.success
+                                        } else {
+                                            pal.border_subtle
+                                        },
+                                    ))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::same(10))
+                                    .show(ui, |ui| {
+                                        let card_w = ui.available_width();
+                                        ui.horizontal(|ui| {
+                                            let badge = if cam.is_capture_card {
+                                                "PLACA HDMI"
+                                            } else {
+                                                "WEBCAM"
+                                            };
+                                            ui.label(
+                                                RichText::new(badge)
+                                                    .size(9.5)
+                                                    .strong()
+                                                    .color(pal.accent_primary),
+                                            );
+                                            if active_sid.is_some() {
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new("AO VIVO")
+                                                                .size(9.5)
+                                                                .strong()
+                                                                .color(pal.success),
+                                                        );
+                                                    },
+                                                );
+                                            }
+                                        });
+                                        ui.label(
+                                            RichText::new(&cam.name)
+                                                .strong()
+                                                .size(12.5)
+                                                .color(pal.text_primary),
+                                        );
+                                        ui.add_space(6.0);
+                                        if let Some(sid) = active_sid {
+                                            if centered_action_button(
+                                                ui,
+                                                Some(VectorIcon::Stop),
+                                                "Parar Compartilhamento",
+                                                pal.danger,
+                                                pal.danger,
+                                                Color32::WHITE,
+                                                Vec2::new(card_w, 30.0),
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                state.active_camera_streams.remove(&cam.index);
+                                                let _ = action_tx.send(
+                                                    UiAction::StopCameraBroadcast {
+                                                        wire_stream_id: sid,
+                                                    },
+                                                );
+                                            }
+                                        } else if centered_action_button(
+                                            ui,
+                                            Some(VectorIcon::Play),
+                                            "Transmitir na Sala",
+                                            with_alpha(pal.accent_primary, 32),
+                                            pal.accent_primary,
+                                            pal.accent_primary,
+                                            Vec2::new(card_w, 30.0),
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            let _ = action_tx.send(UiAction::ToggleCameraBroadcast {
+                                                device_index: cam.index,
+                                                device_name: cam.name.clone(),
+                                                is_capture_card: cam.is_capture_card,
+                                                resolution: state.selected_resolution,
+                                                fps: state.selected_fps,
+                                            });
+                                        }
+                                    });
+                                ui.add_space(6.0);
+                            }
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(10.0);
+
+            // ---------------------------------------------------------------
+            // SECTION 2: Quality & FPS
+            // ---------------------------------------------------------------
+            section_card(ui, pal, "QUALIDADE & FPS", |ui| {
+                let w = ui.available_width();
+                ui.label(RichText::new("Resolucao").size(11.0).color(pal.text_muted));
+                ui.add_space(3.0);
+                let res_w = (w - 12.0) / 3.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for res in [
+                        StreamResolution::P720,
+                        StreamResolution::P1080,
+                        StreamResolution::P1440,
+                    ] {
+                        let sel = state.selected_resolution == res;
+                        if centered_action_button(
+                            ui,
+                            None,
+                            res.label(),
+                            if sel {
+                                with_alpha(pal.accent_primary, 38)
+                            } else {
+                                pal.bg_primary
+                            },
+                            if sel {
+                                pal.accent_primary
+                            } else {
+                                pal.border_subtle
+                            },
+                            if sel {
+                                pal.text_primary
+                            } else {
+                                pal.text_muted
+                            },
+                            Vec2::new(res_w, 28.0),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            state.selected_resolution = res;
+                            state.config.resolution = res;
+                            let _ = action_tx.send(UiAction::SetBandwidthProfile {
+                                profile: state.config.network_profile,
+                                resolution: state.selected_resolution,
+                                fps: state.selected_fps,
+                            });
+                            let _ = action_tx.send(UiAction::SaveConfig(state.config.clone()));
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Taxa de Quadros (FPS)")
+                        .size(11.0)
+                        .color(pal.text_muted),
+                );
+                ui.add_space(3.0);
+                let fps_w = (w - 6.0) * 0.5;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for fps in [StreamFps::Fps30, StreamFps::Fps60] {
+                        let sel = state.selected_fps == fps;
+                        if centered_action_button(
+                            ui,
+                            None,
+                            fps.label(),
+                            if sel {
+                                with_alpha(pal.accent_primary, 38)
+                            } else {
+                                pal.bg_primary
+                            },
+                            if sel {
+                                pal.accent_primary
+                            } else {
+                                pal.border_subtle
+                            },
+                            if sel {
+                                pal.text_primary
+                            } else {
+                                pal.text_muted
+                            },
+                            Vec2::new(fps_w, 28.0),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            state.selected_fps = fps;
+                            state.config.fps = fps;
+                            let _ = action_tx.send(UiAction::SetBandwidthProfile {
+                                profile: state.config.network_profile,
+                                resolution: state.selected_resolution,
+                                fps: state.selected_fps,
+                            });
+                            let _ = action_tx.send(UiAction::SaveConfig(state.config.clone()));
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+
+            // ---------------------------------------------------------------
+            // SECTION 3: Audio (Discord Excluded by Default + 1 Checkbox)
+            // ---------------------------------------------------------------
+            section_card(ui, pal, "AUDIO DA TRANSMISSAO (WASAPI)", |ui| {
+                let w = ui.available_width();
+
+                let (viz_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(w, 24.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(viz_rect, CornerRadius::same(6), pal.bg_primary);
+                paint_audio_visualizer(
+                    ui.painter(),
+                    viz_rect.shrink(4.0),
+                    &registry.get_local_audio_bars(),
+                    pal.accent_primary,
+                    pal.success,
+                );
+
+                ui.add_space(8.0);
+                let mut audio_changed = false;
+
+                // Mode pills
+                let pill_w = (w - 6.0) * 0.5;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let win_sel =
+                        !state.use_mic_input && state.audio_mode == AudioSourceMode::SelectedWindow;
+                    if centered_action_button(
+                        ui,
+                        None,
+                        "Audio da Janela",
+                        if win_sel {
+                            with_alpha(pal.accent_primary, 36)
+                        } else {
+                            pal.bg_primary
+                        },
+                        if win_sel {
+                            pal.accent_primary
+                        } else {
+                            pal.border_subtle
+                        },
+                        if win_sel {
+                            pal.text_primary
+                        } else {
+                            pal.text_muted
+                        },
+                        Vec2::new(pill_w, 28.0),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        state.use_mic_input = false;
+                        state.audio_mode = AudioSourceMode::SelectedWindow;
+                        state.config.audio_source_mode = AudioSourceMode::SelectedWindow;
+                        if let Some(pid) = state.selected_window_pid {
+                            state.selected_audio_pids.clear();
+                            state.selected_audio_pids.insert(pid);
+                        }
+                        audio_changed = true;
+                    }
+
+                    let sys_sel = !state.use_mic_input
+                        && state.audio_mode == AudioSourceMode::AllExceptDiscord;
+                    if centered_action_button(
+                        ui,
+                        None,
+                        "Audio do PC",
+                        if sys_sel {
+                            with_alpha(pal.accent_primary, 36)
+                        } else {
+                            pal.bg_primary
+                        },
+                        if sys_sel {
+                            pal.accent_primary
+                        } else {
+                            pal.border_subtle
+                        },
+                        if sys_sel {
+                            pal.text_primary
+                        } else {
+                            pal.text_muted
+                        },
+                        Vec2::new(pill_w, 28.0),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        state.use_mic_input = false;
+                        state.audio_mode = AudioSourceMode::AllExceptDiscord;
+                        state.config.audio_source_mode = AudioSourceMode::AllExceptDiscord;
+                        audio_changed = true;
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let apps_sel =
+                        !state.use_mic_input && state.audio_mode == AudioSourceMode::OtherWindow;
+                    if centered_action_button(
+                        ui,
+                        None,
+                        "Escolher Apps",
+                        if apps_sel {
+                            with_alpha(pal.accent_primary, 36)
+                        } else {
+                            pal.bg_primary
+                        },
+                        if apps_sel {
+                            pal.accent_primary
+                        } else {
+                            pal.border_subtle
+                        },
+                        if apps_sel {
+                            pal.text_primary
+                        } else {
+                            pal.text_muted
+                        },
+                        Vec2::new(pill_w, 28.0),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        state.use_mic_input = false;
+                        state.audio_mode = AudioSourceMode::OtherWindow;
+                        state.config.audio_source_mode = AudioSourceMode::OtherWindow;
+                        audio_changed = true;
+                    }
+
+                    if centered_action_button(
+                        ui,
+                        None,
+                        "Mic / Placa HDMI",
+                        if state.use_mic_input {
+                            with_alpha(pal.accent_primary, 36)
+                        } else {
+                            pal.bg_primary
+                        },
+                        if state.use_mic_input {
+                            pal.accent_primary
+                        } else {
+                            pal.border_subtle
+                        },
+                        if state.use_mic_input {
+                            pal.text_primary
+                        } else {
+                            pal.text_muted
+                        },
+                        Vec2::new(pill_w, 28.0),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        state.use_mic_input = true;
+                        audio_changed = true;
+                    }
+                });
+
+                if state.use_mic_input {
+                    ui.add_space(6.0);
+                    egui::ComboBox::from_id_salt("mic_input_combo")
+                        .width(w)
+                        .selected_text(
+                            state
+                                .selected_mic_name
+                                .as_deref()
+                                .unwrap_or("Entrada Padrao (Mic / HDMI)"),
+                        )
+                        .show_ui(ui, |ui| {
+                            for dev in &state.audio_inputs {
+                                if ui
+                                    .selectable_value(
+                                        &mut state.selected_mic_name,
+                                        Some(dev.name.clone()),
+                                        &dev.name,
+                                    )
+                                    .clicked()
+                                {
+                                    audio_changed = true;
+                                }
+                            }
+                        });
+                } else if state.audio_mode == AudioSourceMode::OtherWindow {
+                    ui.add_space(6.0);
+                    let inc_discord = state.include_discord_audio;
+                    egui::ScrollArea::vertical()
+                        .id_salt("audio_apps_checklist")
+                        .max_height(115.0)
+                        .show(ui, |ui| {
+                            for win in &state.windows {
+                                if !inc_discord && win.is_discord() {
+                                    continue;
+                                }
+                                let mut checked = state.selected_audio_pids.contains(&win.pid);
+                                let lbl = format!("{} ({})", win.title, win.process_name);
+                                if ui.checkbox(&mut checked, lbl).changed() {
+                                    if checked {
+                                        state.selected_audio_pids.insert(win.pid);
+                                    } else {
+                                        state.selected_audio_pids.remove(&win.pid);
+                                    }
+                                    audio_changed = true;
+                                }
+                            }
+                        });
+                }
+
+                ui.add_space(8.0);
+
+                // Dedicated Discord Audio opt-in checkbox (OFF by default across all options!)
+                Frame::new()
+                    .fill(if state.include_discord_audio {
+                        with_alpha(pal.warning, 24)
+                    } else {
+                        pal.bg_primary
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if state.include_discord_audio {
+                            with_alpha(pal.warning, 140)
+                        } else {
+                            pal.border_subtle
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        let discord_enabled = state.include_discord_audio;
+                        if ui
+                            .checkbox(
+                                &mut state.include_discord_audio,
+                                RichText::new("Incluir audio do Discord")
+                                    .strong()
+                                    .size(12.0)
+                                    .color(if discord_enabled {
+                                        pal.warning
+                                    } else {
+                                        pal.text_primary
+                                    }),
+                            )
+                            .changed()
+                        {
+                            state.config.include_discord_audio = state.include_discord_audio;
+                            if !state.include_discord_audio {
+                                let discord_pids: std::collections::HashSet<u32> = state
+                                    .windows
+                                    .iter()
+                                    .filter(|w| w.is_discord())
+                                    .map(|w| w.pid)
+                                    .collect();
+                                state
+                                    .selected_audio_pids
+                                    .retain(|pid| !discord_pids.contains(pid));
+                            }
+                            let _ = action_tx.send(UiAction::SaveConfig(state.config.clone()));
+                            audio_changed = true;
+                        }
+                        ui.label(
+                            RichText::new(if state.include_discord_audio {
+                                "Ativado: o som do Discord pode passar na transmissao."
+                            } else {
+                                "Desligado por padrao: Discord removido de todas as opcoes."
+                            })
+                            .size(10.5)
+                            .color(pal.text_muted),
+                        );
+                    });
+
+                if audio_changed {
+                    let _ = action_tx.send(UiAction::SetAudioMode {
+                        mode: state.audio_mode,
+                        pids: state.selected_audio_pids.iter().copied().collect(),
+                        use_mic_input: state.use_mic_input,
+                        mic_device_name: state.selected_mic_name.clone(),
+                        include_discord_audio: state.include_discord_audio,
+                    });
+                }
+            });
+
+            ui.add_space(10.0);
+
+            // ---------------------------------------------------------------
+            // SECTION 4: Anti-Tela Preta (DWM) + Anti-DRM Browser
+            // ---------------------------------------------------------------
+            section_card(ui, pal, "ANTI-TELA PRETA (DWM)", |ui| {
+                let w = ui.available_width();
+                ui.label(
+                    RichText::new(
+                        "Evita que janelas em segundo plano congelem usando pino DWM invisivel.",
+                    )
+                    .size(11.0)
+                    .color(pal.text_muted),
+                );
+                ui.add_space(6.0);
+
+                if state.anti_black_screen_active {
+                    if centered_action_button(
+                        ui,
+                        Some(VectorIcon::Stop),
+                        "Desativar Anti-Tela Preta",
+                        with_alpha(pal.danger, 30),
+                        pal.danger,
+                        pal.danger,
+                        Vec2::new(w, 30.0),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        let _ = action_tx.send(UiAction::ToggleAntiBlackScreen {
+                            active: false,
+                            hwnd: 0,
+                        });
+                    }
+                } else {
+                    let target_hwnd = state.selected_window_hwnd.unwrap_or(0);
+                    if centered_action_button(
+                        ui,
+                        Some(VectorIcon::Play),
+                        if target_hwnd != 0 {
+                            "Ativar na Janela Selecionada"
+                        } else {
+                            "Ativar Anti-Tela Preta (Global)"
+                        },
+                        with_alpha(pal.accent_primary, 28),
+                        pal.accent_primary,
+                        pal.accent_primary,
+                        Vec2::new(w, 30.0),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        let _ = action_tx.send(UiAction::ToggleAntiBlackScreen {
+                            active: true,
+                            hwnd: target_hwnd,
+                        });
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Navegador Anti-DRM (sem tela preta):")
+                        .size(10.5)
+                        .color(pal.text_muted),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                    for (url, label) in [
+                        ("https://www.crunchyroll.com", "Crunchyroll"),
+                        ("https://www.netflix.com", "Netflix"),
+                        ("https://www.primevideo.com", "Prime"),
+                        ("https://www.disneyplus.com", "Disney+"),
+                    ] {
+                        if ui.small_button(label).clicked() {
+                            let _ = action_tx.send(UiAction::LaunchStreamingBrowser {
+                                url: Some(url.to_string()),
+                            });
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+
+            // ---------------------------------------------------------------
+            // SECTION 5: Anti-Ping & Bandwidth Control
+            // ---------------------------------------------------------------
+            section_card(ui, pal, "ANTI-PING & BANDA", |ui| {
+                for profile in [
+                    NetworkBandwidthProfile::GamingAntiLag,
+                    NetworkBandwidthProfile::Balanced,
+                    NetworkBandwidthProfile::LanMax,
+                ] {
+                    let selected = state.config.network_profile == profile;
+                    Frame::new()
+                        .fill(if selected {
+                            with_alpha(pal.accent_primary, 26)
+                        } else {
+                            pal.bg_primary
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if selected {
+                                pal.accent_primary
+                            } else {
+                                pal.border_subtle
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width((panel_w - 46.0).max(160.0));
+                            if ui
+                                .selectable_label(
+                                    selected,
+                                    RichText::new(profile.label()).strong().size(12.0),
+                                )
+                                .clicked()
+                            {
+                                state.config.network_profile = profile;
+                                let _ = action_tx.send(UiAction::SetBandwidthProfile {
+                                    profile,
+                                    resolution: state.selected_resolution,
+                                    fps: state.selected_fps,
+                                });
+                                let _ = action_tx.send(UiAction::SaveConfig(state.config.clone()));
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "Teto: {:.1} Mbps • {}",
+                                    profile.total_upload_cap_kbps() as f64 / 1000.0,
+                                    profile.description()
+                                ))
+                                .size(10.5)
+                                .color(pal.text_muted),
+                            );
+                        });
+                    ui.add_space(5.0);
+                }
+            });
+
+            ui.add_space(10.0);
+
+            // ---------------------------------------------------------------
+            // SECTION 6: Gaming Overlay Global Hotkey
+            // ---------------------------------------------------------------
+            section_card(ui, pal, "MODO OVERLAY (ATALHO GLOBAL)", |ui| {
+                ui.label(
+                    RichText::new(
+                        "Abre o overlay por cima do jogo. Voce pode gravar qualquer tecla unica (ex: F8, Insert) ou combo (ex: Ctrl + Shift + X).",
+                    )
+                    .size(11.0)
+                    .color(pal.text_muted),
+                );
+                ui.add_space(6.0);
+
+                if state.recording_overlay_hotkey {
+                    match poll_hotkey_capture(ui.ctx()) {
+                        HotkeyCaptureOutcome::Captured(hk) => {
+                            state.recording_overlay_hotkey = false;
+                            state.overlay_hotkey = hk;
+                            state.config.overlay_hotkey = hk;
+                            let _ = action_tx.send(UiAction::SetOverlayHotkey(hk));
+                            let _ = action_tx.send(UiAction::SaveConfig(state.config.clone()));
+                            state.flash(format!("Atalho do Overlay salvo: {}", hk.label()));
+                        }
+                        HotkeyCaptureOutcome::Cancelled => {
+                            state.recording_overlay_hotkey = false;
+                        }
+                        HotkeyCaptureOutcome::Pending => {
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(80));
+                        }
+                    }
+                }
+
+                let active_label = state.overlay_hotkey.label();
+                let rec_label = if state.recording_overlay_hotkey {
+                    "Aperte tecla ou combo... (ESC cancela)".to_string()
+                } else {
+                    format!("Atalho atual: {}  •  Clique para gravar", active_label)
+                };
+
+                if centered_action_button(
+                    ui,
+                    None,
+                    &rec_label,
+                    if state.recording_overlay_hotkey {
+                        with_alpha(pal.accent_primary, 48)
+                    } else {
+                        with_alpha(pal.accent_secondary, 26)
+                    },
+                    if state.recording_overlay_hotkey {
+                        pal.accent_primary
+                    } else {
+                        pal.accent_secondary
+                    },
+                    if state.recording_overlay_hotkey {
+                        pal.accent_primary
+                    } else {
+                        pal.text_primary
+                    },
+                    Vec2::new(ui.available_width(), 30.0),
+                    true,
+                )
+                .clicked()
+                {
+                    state.recording_overlay_hotkey = !state.recording_overlay_hotkey;
+                }
+
+                ui.add_space(6.0);
+                let btn_w = (ui.available_width() - 6.0) * 0.5;
+                egui::Grid::new("overlay_hotkey_drawer_grid")
+                    .num_columns(2)
+                    .spacing([6.0, 6.0])
+                    .show(ui, |ui| {
+                        for (idx, hk) in OverlayHotkey::ALL.iter().copied().enumerate() {
+                            let sel = state.overlay_hotkey == hk && !state.recording_overlay_hotkey;
+                            let hk_label = hk.label();
+                            if centered_action_button(
+                                ui,
+                                None,
+                                &hk_label,
+                                if sel {
+                                    with_alpha(pal.accent_secondary, 36)
+                                } else {
+                                    pal.bg_primary
+                                },
+                                if sel {
+                                    pal.accent_secondary
+                                } else {
+                                    pal.border_subtle
+                                },
+                                if sel {
+                                    pal.text_primary
+                                } else {
+                                    pal.text_muted
+                                },
+                                Vec2::new(btn_w, 26.0),
+                                true,
+                            )
+                            .clicked()
+                            {
+                                state.recording_overlay_hotkey = false;
+                                state.overlay_hotkey = hk;
+                                state.config.overlay_hotkey = hk;
+                                let _ = action_tx.send(UiAction::SetOverlayHotkey(hk));
+                                let _ = action_tx.send(UiAction::SaveConfig(state.config.clone()));
+                                state.flash(format!("Atalho do Overlay salvo: {}", hk.label()));
+                            }
+                            if idx % 2 == 1 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+            });
+
+            ui.add_space(6.0);
+        });
+}
+
+fn section_card(
+    ui: &mut egui::Ui,
+    pal: &ResolvedPalette,
+    title: &str,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    Frame::new()
+        .fill(pal.bg_tertiary)
+        .stroke(Stroke::new(1.0, pal.border_subtle))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                RichText::new(title)
+                    .size(10.0)
+                    .strong()
+                    .color(pal.text_muted),
+            );
+            ui.add_space(6.0);
+            add_contents(ui);
+        });
+}
+
+fn start_screen_or_window(
+    state: &mut DisCrabUiState,
+    action_tx: &Sender<UiAction>,
+    monitor_index: Option<usize>,
+    window_hwnd: Option<isize>,
+    window_pid: Option<u32>,
+    title: String,
+) {
+    state.screen_broadcast_active = true;
+    let _ = action_tx.send(UiAction::StartScreenBroadcast {
+        monitor_index,
+        window_hwnd,
+        window_pid,
+        window_title: title,
+        resolution: state.selected_resolution,
+        fps: state.selected_fps,
+        capture_cursor: state.capture_cursor,
+        include_discord_audio: state.include_discord_audio,
+    });
+}
+
+fn render_stream_grid(
+    ui: &mut egui::Ui,
+    state: &mut DisCrabUiState,
+    registry: &Arc<GpuVideoRegistry>,
+    pal: &ResolvedPalette,
+    action_tx: &Sender<UiAction>,
+    brand_logo: Option<&egui::TextureHandle>,
+) {
+    if state.streams.is_empty() {
+        let avail = ui.available_size();
+        ui.allocate_ui_with_layout(
+            avail,
+            egui::Layout::centered_and_justified(egui::Direction::TopDown),
+            |ui| {
+                Frame::new()
+                    .fill(pal.bg_secondary)
+                    .stroke(Stroke::new(1.0, pal.border_subtle))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::symmetric(34, 28))
+                    .show(ui, |ui| {
+                        ui.set_max_width(440.0);
+                        ui.vertical_centered(|ui| {
+                            if let Some(tex) = brand_logo {
+                                ui.add(egui::Image::new((tex.id(), Vec2::splat(64.0))));
+                                ui.add_space(10.0);
+                            }
+                            ui.label(
+                                RichText::new("Sala Pronta para Transmitir")
+                                    .strong()
+                                    .size(20.0)
+                                    .color(pal.text_primary),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(
+                                    "Escolha uma tela, janela de jogo ou placa de captura HDMI\nno painel lateral ou envie o convite para seus amigos.",
+                                )
+                                .size(12.5)
+                                .color(pal.text_muted),
+                            );
+                            ui.add_space(18.0);
+
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                if centered_action_button(
+                                    ui,
+                                    Some(VectorIcon::Monitor),
+                                    "Abrir Painel de Transmissao",
+                                    pal.accent_primary,
+                                    pal.accent_primary,
+                                    Color32::WHITE,
+                                    Vec2::new(220.0, 36.0),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    state.active_drawer = ActiveDrawer::Broadcast;
+                                    let _ = action_tx.send(UiAction::RefreshDevices);
+                                }
+
+                                if centered_action_button(
+                                    ui,
+                                    Some(VectorIcon::Link),
+                                    "Copiar Convite",
+                                    pal.bg_tertiary,
+                                    pal.border_subtle,
+                                    pal.text_primary,
+                                    Vec2::new(136.0, 36.0),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    copy_room_invite(state);
+                                }
+                            });
+                        });
+                    });
+            },
+        );
+        return;
+    }
+
+    let indices: Vec<usize> = if let Some(focused) = &state.focused_stream_id {
+        if let Some(i) = state.streams.iter().position(|s| &s.stream_id == focused) {
+            vec![i]
+        } else {
+            (0..state.streams.len()).collect()
+        }
+    } else {
+        (0..state.streams.len()).collect()
+    };
+
+    let count = indices.len();
+    let cols = if count <= 1 { 1 } else { 2 };
+    let rows = (count + cols - 1) / cols;
+    let avail = ui.available_size();
+    let spacing = 12.0;
+    let tile_w = ((avail.x - spacing * (cols as f32 - 1.0)) / cols as f32).max(260.0);
+    let max_tile_h = ((avail.y - spacing * (rows as f32 - 1.0)) / rows as f32).max(220.0);
+    // Keep cards close to 16:9 proportions so multi-stream tiles never look like tall skinny strips
+    let ideal_16_9_h = tile_w * (9.0 / 16.0) + 86.0;
+    let tile_h = if count == 1 {
+        max_tile_h
+    } else {
+        max_tile_h.min(ideal_16_9_h.max(260.0))
+    };
+
+    let mut toggle_focus: Option<String> = None;
+    let mut toggle_popout: Option<String> = None;
+    let mut toggle_manual_local_pause = false;
+    let mut stop_local_stream: Option<(u16, StreamSourceKind)> = None;
+    let mut save_color: Option<(String, discrab_core::color::VideoColorSettings)> = None;
+    let local_preview_suppressed = state.is_local_preview_suppressed();
+    let manual_local_paused = state.manual_pause_self_preview;
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Grid::new("discrab_stream_grid")
+                .num_columns(cols)
+                .spacing([spacing, spacing])
+                .show(ui, |ui| {
+                    for (pos, &idx) in indices.iter().enumerate() {
+                        let is_popped =
+                            state.popout_streams.contains(&state.streams[idx].stream_id);
+                        let is_focused = state.focused_stream_id.as_ref()
+                            == Some(&state.streams[idx].stream_id);
+                        let stream = &mut state.streams[idx];
+
+                        let outcome = render_stream_card(
+                            ui,
+                            stream,
+                            Vec2::new(tile_w, tile_h),
+                            is_focused,
+                            is_popped,
+                            local_preview_suppressed,
+                            manual_local_paused,
+                            registry,
+                            pal,
+                            action_tx,
+                        );
+                        if outcome.want_focus {
+                            toggle_focus = Some(stream.stream_id.clone());
+                        }
+                        if outcome.want_popout {
+                            toggle_popout = Some(stream.stream_id.clone());
+                        }
+                        if outcome.want_toggle_local_pause {
+                            toggle_manual_local_pause = true;
+                        }
+                        if outcome.want_stop_local {
+                            stop_local_stream =
+                                Some((stream.descriptor.wire_stream_id, stream.descriptor.kind));
+                        }
+                        if outcome.color_changed {
+                            save_color = Some((stream.stream_id.clone(), stream.color));
+                        }
+
+                        if (pos + 1) % cols == 0 {
+                            ui.end_row();
+                        }
+                    }
+                });
+        });
+
+    if let Some((wire_id, kind)) = stop_local_stream {
+        match kind {
+            StreamSourceKind::Screen | StreamSourceKind::Window => {
+                state.screen_broadcast_active = false;
+                let _ = action_tx.send(UiAction::StopScreenBroadcast);
+            }
+            StreamSourceKind::Webcam | StreamSourceKind::CaptureCard => {
+                state.active_camera_streams.retain(|_, v| *v != wire_id);
+                let _ = action_tx.send(UiAction::StopCameraBroadcast {
+                    wire_stream_id: wire_id,
+                });
+            }
+        }
+    }
+
+    if toggle_manual_local_pause {
+        state.manual_pause_self_preview = !state.manual_pause_self_preview;
+    }
+
+    if let Some((key, col)) = save_color {
+        state.config.set_color_settings(&key, col);
+        let _ = action_tx.send(UiAction::SaveConfig(state.config.clone()));
+    }
+
+    if let Some(id) = toggle_focus {
+        if state.focused_stream_id.as_ref() == Some(&id) {
+            state.focused_stream_id = None;
+        } else {
+            state.focused_stream_id = Some(id);
+        }
+    }
+
+    if let Some(id) = toggle_popout {
+        if !state.popout_streams.remove(&id) {
+            state.popout_streams.insert(id);
+        }
+    }
+}
+
+struct StreamCardOutcome {
+    want_focus: bool,
+    want_popout: bool,
+    want_toggle_local_pause: bool,
+    want_stop_local: bool,
+    color_changed: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_stream_card(
+    ui: &mut egui::Ui,
+    stream: &mut StreamDisplayItem,
+    size: Vec2,
+    is_focused: bool,
+    is_popped: bool,
+    local_preview_suppressed: bool,
+    manual_local_paused: bool,
+    registry: &Arc<GpuVideoRegistry>,
+    pal: &ResolvedPalette,
+    action_tx: &Sender<UiAction>,
+) -> StreamCardOutcome {
+    let mut out = StreamCardOutcome {
+        want_focus: false,
+        want_popout: false,
+        want_toggle_local_pause: false,
+        want_stop_local: false,
+        color_changed: false,
+    };
+
+    Frame::new()
+        .fill(pal.bg_secondary)
+        .stroke(Stroke::new(
+            1.2,
+            if stream.is_local {
+                with_alpha(pal.accent_primary, 180)
+            } else {
+                pal.border_subtle
+            },
+        ))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            let inner_sz = Vec2::new((size.x - 18.0).max(220.0), (size.y - 18.0).max(180.0));
+            ui.set_min_size(inner_sz);
+            ui.set_max_size(inner_sz);
+
+            ui.vertical(|ui| {
+                // Header: allocate bounded left title + right action buttons so they NEVER overlap!
+                let header_h = 26.0;
+                let (header_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), header_h),
+                    egui::Sense::hover(),
+                );
+                let right_controls_w = if stream.is_local { 134.0 } else { 66.0 };
+                let left_rect = egui::Rect::from_min_max(
+                    header_rect.min,
+                    egui::pos2(
+                        (header_rect.max.x - right_controls_w - 6.0).max(header_rect.min.x + 60.0),
+                        header_rect.max.y,
+                    ),
+                );
+                let right_rect = egui::Rect::from_min_max(
+                    egui::pos2(left_rect.max.x + 4.0, header_rect.min.y),
+                    header_rect.max,
+                );
+
+                // Left: compact source badge + truncated title
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let badge = match stream.descriptor.kind {
+                            StreamSourceKind::Screen => "TELA",
+                            StreamSourceKind::Window => "JANELA",
+                            StreamSourceKind::Webcam => "CAM",
+                            StreamSourceKind::CaptureCard => "HDMI",
+                        };
+                        Frame::new()
+                            .fill(with_alpha(pal.accent_primary, 28))
+                            .stroke(Stroke::new(1.0, with_alpha(pal.accent_primary, 100)))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(badge)
+                                        .size(9.5)
+                                        .strong()
+                                        .color(pal.accent_primary),
+                                );
+                            });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{} • {} • {}p{}",
+                                    stream.descriptor.title,
+                                    stream.descriptor.owner_nickname,
+                                    stream.descriptor.height,
+                                    stream.descriptor.fps
+                                ))
+                                .size(11.5)
+                                .strong()
+                                .color(pal.text_primary),
+                            )
+                            .truncate(),
+                        );
+                    });
+                });
+
+                // Right: crisp vector buttons (Stop for local, Focus, Pop-Out)
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if stream.is_local {
+                            if centered_action_button(
+                                ui,
+                                Some(VectorIcon::Stop),
+                                "Parar",
+                                with_alpha(pal.danger, 34),
+                                pal.danger,
+                                pal.danger,
+                                Vec2::new(62.0, 24.0),
+                                true,
+                            )
+                            .on_hover_text("Parar esta transmissao")
+                            .clicked()
+                            {
+                                out.want_stop_local = true;
+                            }
+                        }
+                        if icon_button(
+                            ui,
+                            VectorIcon::PopOut,
+                            "Abrir em janela Pop-Out separada",
+                            pal.accent_primary,
+                            is_popped,
+                            Vec2::new(26.0, 24.0),
+                        )
+                        .clicked()
+                        {
+                            out.want_popout = true;
+                        }
+                        if icon_button(
+                            ui,
+                            if is_focused {
+                                VectorIcon::Grid
+                            } else {
+                                VectorIcon::Focus
+                            },
+                            if is_focused {
+                                "Voltar para grade"
+                            } else {
+                                "Focar esta tela"
+                            },
+                            pal.accent_primary,
+                            is_focused,
+                            Vec2::new(26.0, 24.0),
+                        )
+                        .clicked()
+                        {
+                            out.want_focus = true;
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+
+                // Video viewport
+                let reserved_bottom = if stream.show_color_panel { 134.0 } else { 36.0 };
+                let video_h = (ui.available_height() - reserved_bottom).max(110.0);
+                let (video_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), video_h),
+                    egui::Sense::click(),
+                );
+                ui.painter()
+                    .rect_filled(video_rect, CornerRadius::same(8), Color32::BLACK);
+
+                let suppress_this_local = stream.is_local && local_preview_suppressed;
+                if suppress_this_local {
+                    ui.painter().text(
+                        video_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Previa local pausada (0% GPU)\nTransmissao segue normal para seus amigos",
+                        egui::FontId::proportional(13.0),
+                        pal.text_muted,
+                    );
+                } else {
+                    let drawn = paint_gpu_video_rect(
+                        ui,
+                        video_rect,
+                        registry,
+                        &stream.stream_id,
+                        format!("main::{}", stream.stream_id),
+                        stream.color,
+                        stream.view.mirrored,
+                        stream.view.paused,
+                    );
+
+                    if !drawn {
+                        ui.painter().text(
+                            video_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            if stream.is_local {
+                                "Aguardando quadros de video local..."
+                            } else {
+                                "Recebendo stream P2P QUIC..."
+                            },
+                            egui::FontId::proportional(13.0),
+                            pal.text_muted,
+                        );
+                    }
+                }
+
+                // Translucent audio visualizer badge bottom-left
+                let bars = if stream.is_local {
+                    registry.get_local_audio_bars()
+                } else {
+                    registry.get_stream_spectrum(&stream.stream_id)
+                };
+                let pill_rect = egui::Rect::from_min_size(
+                    egui::pos2(video_rect.left() + 8.0, video_rect.bottom() - 26.0),
+                    Vec2::new(72.0, 20.0),
+                );
+                ui.painter().rect_filled(
+                    pill_rect,
+                    CornerRadius::same(5),
+                    Color32::from_rgba_unmultiplied(10, 10, 14, 175),
+                );
+                paint_audio_visualizer(
+                    ui.painter(),
+                    pill_rect.shrink(3.0),
+                    &bars,
+                    pal.accent_primary,
+                    pal.accent_secondary,
+                );
+
+                ui.add_space(5.0);
+
+                // Footer controls
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if !stream.is_local {
+                        if icon_button(
+                            ui,
+                            if stream.view.muted {
+                                VectorIcon::VolumeMuted
+                            } else {
+                                VectorIcon::VolumeOn
+                            },
+                            if stream.view.muted { "Ativar som" } else { "Mutar" },
+                            if stream.view.muted {
+                                pal.danger
+                            } else {
+                                pal.text_primary
+                            },
+                            stream.view.muted,
+                            Vec2::new(26.0, 24.0),
+                        )
+                        .clicked()
+                        {
+                            stream.view.muted = !stream.view.muted;
+                            let _ = action_tx.send(UiAction::SetStreamVolume {
+                                stream_id: stream.stream_id.clone(),
+                                volume: stream.view.volume,
+                                muted: stream.view.muted,
+                            });
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut stream.view.volume, 0.0..=2.0)
+                                    .show_value(false),
+                            )
+                            .changed()
+                        {
+                            let _ = action_tx.send(UiAction::SetStreamVolume {
+                                stream_id: stream.stream_id.clone(),
+                                volume: stream.view.volume,
+                                muted: stream.view.muted,
+                            });
+                        }
+                    } else if centered_action_button(
+                        ui,
+                        Some(if manual_local_paused {
+                            VectorIcon::Eye
+                        } else {
+                            VectorIcon::EyeOff
+                        }),
+                        if manual_local_paused {
+                            "Ver Previa"
+                        } else {
+                            "0% GPU"
+                        },
+                        if manual_local_paused {
+                            with_alpha(pal.accent_primary, 36)
+                        } else {
+                            pal.bg_tertiary
+                        },
+                        if manual_local_paused {
+                            pal.accent_primary
+                        } else {
+                            pal.border_subtle
+                        },
+                        if manual_local_paused {
+                            pal.accent_primary
+                        } else {
+                            pal.text_muted
+                        },
+                        Vec2::new(88.0, 24.0),
+                        true,
+                    )
+                    .on_hover_text("Pausar previa local para economizar GPU (a live continua normal para amigos)")
+                    .clicked()
+                    {
+                        out.want_toggle_local_pause = true;
+                    }
+
+                    if icon_button(
+                        ui,
+                        if stream.view.paused {
+                            VectorIcon::Play
+                        } else {
+                            VectorIcon::Pause
+                        },
+                        if stream.view.paused {
+                            "Retomar"
+                        } else {
+                            "Pausar visualizacao"
+                        },
+                        pal.accent_primary,
+                        stream.view.paused,
+                        Vec2::new(26.0, 24.0),
+                    )
+                    .clicked()
+                    {
+                        stream.view.paused = !stream.view.paused;
+                    }
+
+                    if icon_button(
+                        ui,
+                        VectorIcon::Mirror,
+                        "Espelhar horizontalmente",
+                        pal.accent_primary,
+                        stream.view.mirrored,
+                        Vec2::new(26.0, 24.0),
+                    )
+                    .clicked()
+                    {
+                        stream.view.mirrored = !stream.view.mirrored;
+                    }
+
+                    if centered_action_button(
+                        ui,
+                        Some(VectorIcon::Sliders),
+                        "Cor GPU",
+                        if stream.show_color_panel {
+                            with_alpha(pal.accent_primary, 36)
+                        } else {
+                            pal.bg_tertiary
+                        },
+                        if stream.show_color_panel {
+                            pal.accent_primary
+                        } else {
+                            pal.border_subtle
+                        },
+                        if stream.show_color_panel {
+                            pal.accent_primary
+                        } else {
+                            pal.text_primary
+                        },
+                        Vec2::new(82.0, 24.0),
+                        true,
+                    )
+                    .on_hover_text("Brilho, Gama, Contraste e HDMI 16-235 em WGSL")
+                    .clicked()
+                    {
+                        stream.show_color_panel = !stream.show_color_panel;
+                    }
+
+                    if !stream.is_local {
+                        if ui
+                            .small_button("PLI")
+                            .on_hover_text("Solicitar Keyframe IDR imediato")
+                            .clicked()
+                        {
+                            let _ = action_tx.send(UiAction::RequestKeyframe {
+                                peer_id: stream.descriptor.owner_peer_id.clone(),
+                                wire_stream_id: stream.descriptor.wire_stream_id,
+                            });
+                        }
+                    }
+                });
+
+                if stream.show_color_panel {
+                    ui.separator();
+                    out.color_changed = render_inline_color_controls(ui, &mut stream.color, pal);
+                }
+            });
+        });
+
+    out
+}
+
+/// Bottom-anchored P2P Chat Drawer with properly sized non-clipping composer bar.
+fn render_chat_drawer(
+    ui: &mut egui::Ui,
+    state: &mut DisCrabUiState,
+    pal: &ResolvedPalette,
+    action_tx: &Sender<UiAction>,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Chat P2P & Arquivos")
+                .strong()
+                .size(14.5)
+                .color(pal.text_primary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if icon_button(
+                ui,
+                VectorIcon::Close,
+                "Fechar chat",
+                pal.text_muted,
+                false,
+                Vec2::new(26.0, 26.0),
+            )
+            .clicked()
+            {
+                state.active_drawer = ActiveDrawer::None;
+            }
+        });
+    });
+    ui.label(
+        RichText::new("Arraste arquivos para a janela ou cole prints com Ctrl+V.")
+            .size(10.5)
+            .color(pal.text_muted),
+    );
+    ui.separator();
+
+    let composer_reserved_h = if state.show_kaomoji_picker {
+        196.0
+    } else {
+        48.0
+    };
+    let list_h = (ui.available_height() - composer_reserved_h).max(120.0);
+
+    // Messages area with exact height so composer always stays docked at the bottom
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), list_h),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            egui::ScrollArea::vertical()
+                .stick_to_bottom(true)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for msg in &state.chat_messages {
+                        if msg.sender_id == "system" {
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new(&msg.text)
+                                        .italics()
+                                        .size(11.0)
+                                        .color(pal.text_muted),
+                                );
+                            });
+                            ui.add_space(6.0);
+                            continue;
+                        }
+
+                        let bubble_bg = if msg.is_self {
+                            with_alpha(pal.accent_primary, 26)
+                        } else {
+                            pal.bg_tertiary
+                        };
+                        Frame::new()
+                            .fill(bubble_bg)
+                            .stroke(Stroke::new(1.0, pal.border_subtle))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width() - 4.0);
+                                ui.label(
+                                    RichText::new(&msg.sender_name)
+                                        .strong()
+                                        .size(11.0)
+                                        .color(if msg.is_self {
+                                            pal.accent_primary
+                                        } else {
+                                            pal.accent_secondary
+                                        }),
+                                );
+                                if !msg.text.is_empty() {
+                                    ui.label(
+                                        RichText::new(&msg.text)
+                                            .size(12.5)
+                                            .color(pal.text_primary),
+                                    );
+                                }
+                                if let Some(att) = &msg.attachment {
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Arquivo: {} ({:.1} KB)",
+                                                att.name,
+                                                att.size_bytes as f64 / 1024.0
+                                            ))
+                                            .size(11.5)
+                                            .strong(),
+                                        );
+                                        if let Some(path) = &att.local_path {
+                                            if ui.small_button("Abrir").clicked() {
+                                                let _ = action_tx.send(
+                                                    UiAction::OpenExternalPath(path.clone()),
+                                                );
+                                            }
+                                            if ui.small_button("Salvar como").clicked() {
+                                                if let Some(dest) = rfd::FileDialog::new()
+                                                    .set_file_name(&att.name)
+                                                    .save_file()
+                                                {
+                                                    let _ = std::fs::copy(path, dest);
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                        ui.add_space(5.0);
+                    }
+                });
+        },
+    );
+
+    if state.show_kaomoji_picker {
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            for (idx, cat) in KAOMOJI_CATEGORIES.iter().enumerate() {
+                if ui
+                    .selectable_label(state.selected_kaomoji_cat == idx, cat.label)
+                    .clicked()
+                {
+                    state.selected_kaomoji_cat = idx;
+                }
+            }
+        });
+        egui::ScrollArea::vertical().max_height(88.0).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let items = KAOMOJI_CATEGORIES[state.selected_kaomoji_cat].items;
+                for &k in items {
+                    if ui.small_button(k).clicked() {
+                        state.chat_input.push_str(k);
+                        state.chat_input.push(' ');
+                    }
+                }
+            });
+        });
+    }
+
+    ui.separator();
+    ui.add_space(2.0);
+    let bar_w = ui.available_width();
+    let attach_w = 28.0;
+    let kaomoji_w = 46.0;
+    let send_w = 62.0;
+    let input_w = (bar_w - attach_w - kaomoji_w - send_w - 18.0).max(70.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if icon_button(
+            ui,
+            VectorIcon::Attach,
+            "Enviar arquivo via QUIC",
+            pal.accent_primary,
+            false,
+            Vec2::new(attach_w, 30.0),
+        )
+        .clicked()
+        {
+            if let Some(path) = rfd::FileDialog::new().pick_file() {
+                let file_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "arquivo.bin".into());
+                let mime_type = guess_mime(&file_name).to_string();
+                let _ = action_tx.send(UiAction::SendChatFile {
+                    path,
+                    file_name,
+                    mime_type,
+                });
+            }
+        }
+
+        if centered_action_button(
+            ui,
+            None,
+            "(^_^)",
+            if state.show_kaomoji_picker {
+                with_alpha(pal.accent_primary, 36)
+            } else {
+                pal.bg_tertiary
+            },
+            if state.show_kaomoji_picker {
+                pal.accent_primary
+            } else {
+                pal.border_subtle
+            },
+            if state.show_kaomoji_picker {
+                pal.accent_primary
+            } else {
+                pal.text_muted
+            },
+            Vec2::new(kaomoji_w, 30.0),
+            true,
+        )
+        .on_hover_text("Kaomojis & Emotes")
+        .clicked()
+        {
+            state.show_kaomoji_picker = !state.show_kaomoji_picker;
+        }
+
+        let input_resp = ui.add_sized(
+            Vec2::new(input_w, 30.0),
+            egui::TextEdit::singleline(&mut state.chat_input)
+                .margin(Margin::symmetric(8, 6))
+                .hint_text("Mensagem..."),
+        );
+        let send_enter =
+            input_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+        if centered_action_button(
+            ui,
+            None,
+            "Enviar",
+            pal.accent_primary,
+            pal.accent_primary,
+            Color32::WHITE,
+            Vec2::new(send_w, 30.0),
+            true,
+        )
+        .clicked()
+            || send_enter
+        {
+            let txt = state.chat_input.trim().to_string();
+            if !txt.is_empty() {
+                state.chat_input.clear();
+                let _ = action_tx.send(UiAction::SendChatText(txt));
+            }
+        }
+    });
+}
+
+fn copy_room_invite(state: &mut DisCrabUiState) {
+    let invite_text = if state.shareable_ticket.starts_with("DC2_") {
+        format_shareable_invite_from_ticket(
+            &state.active_room_name,
+            &state.active_room_password,
+            &state.shareable_ticket,
+        )
+    } else {
+        let peers = if state.local_node_id.is_empty() {
+            Vec::new()
+        } else {
+            vec![state.local_node_id.clone()]
+        };
+        format_shareable_invite(&state.active_room_name, &state.active_room_password, &peers)
+    };
+    if let Ok(mut cb) = arboard::Clipboard::new() {
+        let _ = cb.set_text(invite_text);
+        state.flash("Convite copiado! Envie no Discord ou WhatsApp.");
+    }
+}
+
+fn guess_mime(file_name: &str) -> &'static str {
+    let lower = file_name.to_lowercase();
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else if lower.ends_with(".zip") {
+        "application/zip"
+    } else {
+        "application/octet-stream"
+    }
+}

@@ -1,0 +1,31 @@
+[package]
+name = "discrab-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "discrab-v2"
+path = "src/main.rs"
+
+[dependencies]
+discrab-core.workspace = true
+discrab-media.workspace = true
+discrab-net.workspace = true
+discrab-platform.workspace = true
+discrab-ui.workspace = true
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+directories.workspace = true
+eframe.workspace = true
+egui.workspace = true
+image.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"

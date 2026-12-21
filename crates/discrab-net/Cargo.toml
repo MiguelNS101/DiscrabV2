@@ -1,0 +1,25 @@
+[package]
+name = "discrab-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+discrab-core.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+futures-lite.workspace = true
+hex.workspace = true
+iroh.workspace = true
+iroh-gossip.workspace = true
+parking_lot.workspace = true
+postcard.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
