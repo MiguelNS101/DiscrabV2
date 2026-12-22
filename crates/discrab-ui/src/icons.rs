@@ -61,6 +61,8 @@ pub enum VectorIcon {
     Mirror,
     Sliders,
     Overlay,
+    Fullscreen,
+    ExitFullscreen,
 }
 
 /// Paints a crisp vector icon centered inside `rect`.
@@ -263,6 +265,32 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: VectorIcon, color: 
             let hud = Rect::from_center_size(pos2(c.x + s * 0.22, c.y + s * 0.12), vec2(s * 0.72, s * 0.54));
             painter.rect_filled(hud, CornerRadius::same(1), with_alpha(color, 95));
             painter.rect_stroke(hud, CornerRadius::same(1), thin, egui::StrokeKind::Middle);
+        }
+        VectorIcon::Fullscreen => {
+            let d = s * 0.66;
+            let leg = s * 0.42;
+            // 4 crisp outward corner brackets + diagonal hint
+            painter.line_segment([pos2(c.x - d, c.y - d), pos2(c.x - d + leg, c.y - d)], stroke);
+            painter.line_segment([pos2(c.x - d, c.y - d), pos2(c.x - d, c.y - d + leg)], stroke);
+            painter.line_segment([pos2(c.x + d, c.y - d), pos2(c.x + d - leg, c.y - d)], stroke);
+            painter.line_segment([pos2(c.x + d, c.y - d), pos2(c.x + d, c.y - d + leg)], stroke);
+            painter.line_segment([pos2(c.x - d, c.y + d), pos2(c.x - d + leg, c.y + d)], stroke);
+            painter.line_segment([pos2(c.x - d, c.y + d), pos2(c.x - d, c.y + d - leg)], stroke);
+            painter.line_segment([pos2(c.x + d, c.y + d), pos2(c.x + d - leg, c.y + d)], stroke);
+            painter.line_segment([pos2(c.x + d, c.y + d), pos2(c.x + d, c.y + d - leg)], stroke);
+        }
+        VectorIcon::ExitFullscreen => {
+            let d = s * 0.22;
+            let leg = s * 0.46;
+            // 4 inward-pointing corner brackets
+            painter.line_segment([pos2(c.x - d, c.y - d), pos2(c.x - d - leg, c.y - d)], stroke);
+            painter.line_segment([pos2(c.x - d, c.y - d), pos2(c.x - d, c.y - d - leg)], stroke);
+            painter.line_segment([pos2(c.x + d, c.y - d), pos2(c.x + d + leg, c.y - d)], stroke);
+            painter.line_segment([pos2(c.x + d, c.y - d), pos2(c.x + d, c.y - d - leg)], stroke);
+            painter.line_segment([pos2(c.x - d, c.y + d), pos2(c.x - d - leg, c.y + d)], stroke);
+            painter.line_segment([pos2(c.x - d, c.y + d), pos2(c.x - d, c.y + d + leg)], stroke);
+            painter.line_segment([pos2(c.x + d, c.y + d), pos2(c.x + d + leg, c.y + d)], stroke);
+            painter.line_segment([pos2(c.x + d, c.y + d), pos2(c.x + d, c.y + d + leg)], stroke);
         }
     }
 }

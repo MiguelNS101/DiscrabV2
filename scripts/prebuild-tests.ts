@@ -292,6 +292,21 @@ function runDisCrabV2RustWorkspaceTests(): void {
       v2Titlebar.includes('compact_titlebar'),
     'Layout vertical/retrato (1 coluna empilhada + gaveta inferior animada + barra compacta + janela mínima 440px) validado'
   );
+
+  // Guardas de Fullscreen real (vídeo borda a borda + janela + pop-out + F11/Esc + Maximizar Win32)
+  assert(
+    v2MainRs.includes('.with_maximize_button(true)') &&
+      v2UiLib.includes('ViewportCommand::Fullscreen(') &&
+      v2UiLib.includes('ViewportCommand::EnableButtons') &&
+      v2UiLib.includes('egui::Key::F11') &&
+      v2UiLib.includes('render_fullscreen_stream_view') &&
+      v2Workspace.includes('pub fn render_fullscreen_stream_view(') &&
+      v2Workspace.includes('video_resp.double_clicked()') &&
+      v2Titlebar.includes('VectorIcon::Fullscreen') &&
+      v2Modals.includes('ViewportCommand::Fullscreen(next_fs)') &&
+      v2Icons.includes('VectorIcon::ExitFullscreen'),
+    'Tela Cheia real (vídeo borda a borda com HUD auto-ocultável, F11/Esc, duplo clique, Pop-Out e Maximizar Win32) validada'
+  );
 }
 
 try {

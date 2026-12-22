@@ -107,6 +107,7 @@ fn main() -> eframe::Result<()> {
         .with_min_inner_size(LOBBY_WINDOW_SIZE)
         .with_decorations(false)
         .with_resizable(false)
+        .with_maximize_button(true)
         .with_transparent(false);
 
     if let Some(icon) = load_embedded_icon() {

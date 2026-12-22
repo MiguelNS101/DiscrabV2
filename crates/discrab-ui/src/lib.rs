@@ -17,7 +17,7 @@ use crate::views::modals::{
 };
 use crate::views::overlay::render_overlay_viewport;
 use crate::views::titlebar::render_titlebar;
-use crate::views::workspace::render_workspace;
+use crate::views::workspace::{render_fullscreen_stream_view, render_workspace};
 use crossbeam_channel::{Receiver, Sender};
 use discrab_core::config::UserConfig;
 use discrab_core::theme::ThemeConfig;
@@ -41,6 +41,7 @@ pub struct DisCrabApp {
     cached_palette: theme::ResolvedPalette,
     last_local_preview_suppressed: bool,
     was_overlay_open: bool,
+    last_window_fullscreen: bool,
     overlay_backdrop_tex: Option<egui::TextureHandle>,
 }
 
@@ -74,6 +75,7 @@ impl DisCrabApp {
             cached_palette,
             last_local_preview_suppressed: false,
             was_overlay_open: false,
+            last_window_fullscreen: false,
             overlay_backdrop_tex: None,
         }
     }
@@ -105,10 +107,23 @@ impl DisCrabApp {
 
             if self.state.in_room {
                 ctx.send_viewport_cmd(ViewportCommand::Resizable(true));
+                ctx.send_viewport_cmd(ViewportCommand::EnableButtons {
+                    close: true,
+                    minimized: true,
+                    maximize: true,
+                });
                 ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(440.0, 560.0)));
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(target_size));
             } else {
+                self.state.exit_fullscreen();
+                self.last_window_fullscreen = false;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+                ctx.send_viewport_cmd(ViewportCommand::EnableButtons {
+                    close: true,
+                    minimized: true,
+                    maximize: false,
+                });
                 ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(target_size));
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(target_size));
                 ctx.send_viewport_cmd(ViewportCommand::Resizable(false));
@@ -138,14 +153,53 @@ impl DisCrabApp {
         }
     }
 
+    fn sync_fullscreen_viewport(&mut self, ctx: &egui::Context) {
+        let want_fs = self.state.in_room && self.state.is_any_main_fullscreen();
+        if want_fs != self.last_window_fullscreen {
+            self.last_window_fullscreen = want_fs;
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(want_fs));
+        }
+    }
+
     fn handle_global_shortcuts_and_drops(&mut self, ctx: &egui::Context) {
+        let any_text_focused = ctx.memory(|m| m.focused().is_some());
+
+        // Global F11 / Esc fullscreen controls in workspace mode
+        if self.state.in_room && !self.state.recording_overlay_hotkey {
+            let (f11_pressed, esc_pressed) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::F11),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+
+            if f11_pressed {
+                if self.state.is_any_main_fullscreen() {
+                    self.state.exit_fullscreen();
+                } else if let Some(target_id) = self
+                    .state
+                    .focused_stream_id
+                    .clone()
+                    .or_else(|| {
+                        (self.state.streams.len() == 1)
+                            .then(|| self.state.streams[0].stream_id.clone())
+                    })
+                {
+                    self.state.enter_stream_fullscreen(target_id);
+                } else {
+                    self.state.window_fullscreen = true;
+                }
+            } else if esc_pressed && self.state.is_any_main_fullscreen() && !any_text_focused {
+                self.state.exit_fullscreen();
+            }
+        }
+
         // Global Ctrl+V handling: in Lobby paste invite; in Workspace paste clipboard image into chat
         let paste_pressed = ctx.input(|i| {
             i.events
                 .iter()
                 .any(|e| matches!(e, egui::Event::Paste(_)))
         });
-        let any_text_focused = ctx.memory(|m| m.focused().is_some());
 
         if paste_pressed && !self.state.in_room && !any_text_focused {
             try_paste_invite_from_clipboard(&mut self.state, &self.action_tx);
@@ -241,28 +295,41 @@ impl eframe::App for DisCrabApp {
             self.cached_palette = apply_theme(ctx, &self.state.config.theme);
         }
 
-        // 3. Adapt window size when transitioning Lobby <-> Workspace
+        // 3. Adapt window size & fullscreen shortcuts
         self.sync_window_layout(ctx);
         self.handle_global_shortcuts_and_drops(ctx);
+        self.sync_fullscreen_viewport(ctx);
 
         let pal = self.cached_palette;
+        let in_video_fullscreen = self.state.in_room && self.state.fullscreen_stream_id.is_some();
 
-        // 4. Custom Frameless Window Titlebar
-        egui::TopBottomPanel::top("discrab_titlebar")
-            .frame(Frame::new().inner_margin(Margin::ZERO))
-            .show(ctx, |ui| {
-                render_titlebar(
-                    ctx,
-                    ui,
-                    &mut self.state,
-                    &pal,
-                    &self.action_tx,
-                    self.brand_logo.as_ref(),
-                );
-            });
+        // 4. Custom Frameless Window Titlebar (hidden during immersive video fullscreen)
+        if !in_video_fullscreen {
+            egui::TopBottomPanel::top("discrab_titlebar")
+                .frame(Frame::new().inner_margin(Margin::ZERO))
+                .show(ctx, |ui| {
+                    render_titlebar(
+                        ctx,
+                        ui,
+                        &mut self.state,
+                        &pal,
+                        &self.action_tx,
+                        self.brand_logo.as_ref(),
+                    );
+                });
+        }
 
-        // 5. Lobby or Full Workspace
-        if self.state.in_room {
+        // 5. Lobby, Full Workspace, or Immersive Video Fullscreen
+        if in_video_fullscreen {
+            render_fullscreen_stream_view(
+                ctx,
+                &mut self.state,
+                &self.registry,
+                &pal,
+                &self.action_tx,
+            );
+            render_popout_viewports(ctx, &mut self.state, &self.registry, &pal, &self.action_tx);
+        } else if self.state.in_room {
             render_workspace(
                 ctx,
                 &mut self.state,
@@ -290,6 +357,9 @@ impl eframe::App for DisCrabApp {
                     );
                 });
         }
+
+        // Apply any fullscreen toggle triggered by buttons/double-click during this frame immediately
+        self.sync_fullscreen_viewport(ctx);
 
         // 5.5 Native Always-On-Top Gaming Overlay HUD (toggled via global hotkey or button)
         if let Some(snap) = self.state.overlay_backdrop_pending.take() {

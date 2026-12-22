@@ -495,8 +495,13 @@ pub struct DisCrabUiState {
     // Streams & Pop-Outs
     pub streams: Vec<StreamDisplayItem>,
     pub focused_stream_id: Option<StreamId>,
+    pub fullscreen_stream_id: Option<StreamId>,
+    pub window_fullscreen: bool,
+    pub fullscreen_hud_last_active: Instant,
+    pub fullscreen_last_pointer_pos: Option<egui::Pos2>,
     pub popout_streams: HashSet<StreamId>,
     pub popout_always_on_top: HashMap<StreamId, bool>,
+    pub popout_fullscreen: HashSet<StreamId>,
 
     // Performance / zero-GPU background self-preview pause
     pub main_window_focused: bool,
@@ -598,8 +603,13 @@ impl DisCrabUiState {
             anti_black_screen_target: None,
             streams: Vec::new(),
             focused_stream_id: None,
+            fullscreen_stream_id: None,
+            window_fullscreen: false,
+            fullscreen_hud_last_active: Instant::now(),
+            fullscreen_last_pointer_pos: None,
             popout_streams: HashSet::new(),
             popout_always_on_top: HashMap::new(),
+            popout_fullscreen: HashSet::new(),
             main_window_focused: true,
             main_window_minimized: false,
             auto_pause_self_preview_bg: true,
@@ -638,6 +648,21 @@ impl DisCrabUiState {
 
     pub fn flash(&mut self, msg: impl Into<String>) {
         self.status_flash = Some((msg.into(), Instant::now()));
+    }
+
+    pub fn enter_stream_fullscreen(&mut self, stream_id: StreamId) {
+        self.fullscreen_stream_id = Some(stream_id);
+        self.window_fullscreen = true;
+        self.fullscreen_hud_last_active = Instant::now();
+    }
+
+    pub fn exit_fullscreen(&mut self) {
+        self.fullscreen_stream_id = None;
+        self.window_fullscreen = false;
+    }
+
+    pub fn is_any_main_fullscreen(&self) -> bool {
+        self.fullscreen_stream_id.is_some() || self.window_fullscreen
     }
 
     /// Switches the right workspace drawer (`Broadcast` / `Chat` / `None`) with smooth slide & crossfade animation.
@@ -769,7 +794,10 @@ impl DisCrabUiState {
                 self.active_camera_streams.clear();
                 self.streams.clear();
                 self.popout_streams.clear();
+                self.popout_fullscreen.clear();
                 self.focused_stream_id = None;
+                self.fullscreen_stream_id = None;
+                self.window_fullscreen = false;
                 self.peer_health.clear();
                 self.peer_count = 0;
                 self.chat_messages.clear();
@@ -824,8 +852,13 @@ impl DisCrabUiState {
                 }
                 self.streams.retain(|s| s.stream_id != stream_id);
                 self.popout_streams.remove(&stream_id);
+                self.popout_fullscreen.remove(&stream_id);
                 if self.focused_stream_id.as_ref() == Some(&stream_id) {
                     self.focused_stream_id = None;
+                }
+                if self.fullscreen_stream_id.as_ref() == Some(&stream_id) {
+                    self.fullscreen_stream_id = None;
+                    self.window_fullscreen = false;
                 }
             }
             UiEvent::CameraBroadcastState {

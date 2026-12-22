@@ -23,12 +23,24 @@ pub fn render_titlebar(
         Sense::click_and_drag(),
     );
 
-    if response.drag_started_by(egui::PointerButton::Primary) {
-        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-    }
     if response.double_clicked() && state.in_room {
-        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
+        if state.is_any_main_fullscreen() {
+            state.exit_fullscreen();
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        } else {
+            let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            ctx.send_viewport_cmd(ViewportCommand::Resizable(true));
+            ctx.send_viewport_cmd(ViewportCommand::EnableButtons {
+                close: true,
+                minimized: true,
+                maximize: true,
+            });
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
+        }
+    } else if response.drag_started_by(egui::PointerButton::Primary)
+        && !state.is_any_main_fullscreen()
+    {
+        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
     }
 
     let painter = ui.painter();
@@ -40,9 +52,9 @@ pub fn render_titlebar(
 
     let inner_rect = rect.shrink2(Vec2::new(12.0, 4.0));
     let total_w = inner_rect.width();
-    let compact_titlebar = state.in_room && total_w < 640.0;
-    let ultra_narrow = state.in_room && total_w < 510.0;
-    let right_controls_w = if state.in_room { 244.0 } else { 184.0 };
+    let compact_titlebar = state.in_room && total_w < 670.0;
+    let ultra_narrow = state.in_room && total_w < 540.0;
+    let right_controls_w = if state.in_room { 276.0 } else { 184.0 };
     let left_rect = Rect::from_min_max(
         inner_rect.min,
         egui::pos2(
@@ -173,19 +185,57 @@ pub fn render_titlebar(
                     let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                     if icon_button(
                         ui,
-                        if is_max {
+                        if is_max || state.is_any_main_fullscreen() {
                             VectorIcon::Restore
                         } else {
                             VectorIcon::Maximize
                         },
-                        "Maximizar / Restaurar",
+                        "Maximizar / Restaurar janela",
                         pal.text_primary,
                         false,
                         win_btn_sz,
                     )
                     .clicked()
                     {
-                        ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
+                        if state.is_any_main_fullscreen() {
+                            state.exit_fullscreen();
+                            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                        } else {
+                            ctx.send_viewport_cmd(ViewportCommand::Resizable(true));
+                            ctx.send_viewport_cmd(ViewportCommand::EnableButtons {
+                                close: true,
+                                minimized: true,
+                                maximize: true,
+                            });
+                            ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
+                        }
+                    }
+
+                    // True borderless OS Fullscreen toggle (F11)
+                    let is_fs = state.is_any_main_fullscreen();
+                    if icon_button(
+                        ui,
+                        if is_fs {
+                            VectorIcon::ExitFullscreen
+                        } else {
+                            VectorIcon::Fullscreen
+                        },
+                        if is_fs {
+                            "Sair da Tela Cheia (F11 / Esc)"
+                        } else {
+                            "Tela Cheia (F11)"
+                        },
+                        pal.accent_primary,
+                        is_fs,
+                        win_btn_sz,
+                    )
+                    .clicked()
+                    {
+                        if is_fs {
+                            state.exit_fullscreen();
+                        } else {
+                            state.window_fullscreen = true;
+                        }
                     }
                 }
 

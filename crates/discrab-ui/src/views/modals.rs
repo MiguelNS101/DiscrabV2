@@ -61,162 +61,208 @@ pub fn render_popout_viewports(
                 return;
             }
 
+            let is_popout_fs = state.popout_fullscreen.contains(&stream_id);
+            let mut fs_target: Option<bool> = None;
+            let (f11_pressed, esc_pressed) = vp_ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::F11),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            if f11_pressed {
+                fs_target = Some(!is_popout_fs);
+            } else if esc_pressed && is_popout_fs {
+                fs_target = Some(false);
+            }
+
             let stream = &mut state.streams[stream_idx];
             let mut close_clicked = false;
             let mut pin_toggled = false;
 
-            egui::TopBottomPanel::bottom("popout_controls")
-                .frame(
-                    Frame::new()
-                        .fill(pal.bg_secondary)
-                        .inner_margin(Margin::symmetric(10, 6)),
-                )
-                .show(vp_ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&stream.descriptor.title)
-                                    .strong()
-                                    .size(12.0)
-                                    .color(pal.text_primary),
-                            )
-                            .truncate(),
-                        );
+            let vp_screen = vp_ctx.screen_rect();
+            let near_bottom = vp_ctx
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| p.y >= vp_screen.bottom() - 80.0);
+            let show_bottom_bar = !is_popout_fs || stream.show_color_panel || near_bottom;
 
-                        if icon_button(
-                            ui,
-                            if stream.view.muted {
-                                VectorIcon::VolumeMuted
-                            } else {
-                                VectorIcon::VolumeOn
-                            },
-                            if stream.view.muted { "Ativar som" } else { "Mutar" },
-                            if stream.view.muted {
-                                pal.danger
-                            } else {
-                                pal.text_primary
-                            },
-                            stream.view.muted,
-                            Vec2::new(26.0, 24.0),
-                        )
-                        .clicked()
-                        {
-                            stream.view.muted = !stream.view.muted;
-                            let _ = action_tx.send(UiAction::SetStreamVolume {
-                                stream_id: stream.stream_id.clone(),
-                                volume: stream.view.volume,
-                                muted: stream.view.muted,
-                            });
-                        }
-                        let vol_resp = ui.add(
-                            egui::Slider::new(&mut stream.view.volume, 0.0..=2.0)
-                                .show_value(false)
-                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                        );
-                        if vol_resp.changed() {
-                            let _ = action_tx.send(UiAction::SetStreamVolume {
-                                stream_id: stream.stream_id.clone(),
-                                volume: stream.view.volume,
-                                muted: stream.view.muted,
-                            });
-                        }
+            if show_bottom_bar {
+                egui::TopBottomPanel::bottom("popout_controls")
+                    .frame(
+                        Frame::new()
+                            .fill(pal.bg_secondary)
+                            .inner_margin(Margin::symmetric(10, 6)),
+                    )
+                    .show(vp_ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&stream.descriptor.title)
+                                        .strong()
+                                        .size(12.0)
+                                        .color(pal.text_primary),
+                                )
+                                .truncate(),
+                            );
 
-                        if centered_action_button(
-                            ui,
-                            Some(VectorIcon::Sliders),
-                            "Cor GPU",
-                            if stream.show_color_panel {
-                                with_alpha(pal.accent_primary, 36)
-                            } else {
-                                pal.bg_tertiary
-                            },
-                            if stream.show_color_panel {
-                                pal.accent_primary
-                            } else {
-                                pal.border_subtle
-                            },
-                            if stream.show_color_panel {
-                                pal.accent_primary
-                            } else {
-                                pal.text_primary
-                            },
-                            Vec2::new(80.0, 24.0),
-                            true,
-                        )
-                        .clicked()
-                        {
-                            stream.show_color_panel = !stream.show_color_panel;
-                        }
-
-                        if icon_button(
-                            ui,
-                            VectorIcon::Mirror,
-                            "Espelhar",
-                            pal.accent_primary,
-                            stream.view.mirrored,
-                            Vec2::new(26.0, 24.0),
-                        )
-                        .clicked()
-                        {
-                            stream.view.mirrored = !stream.view.mirrored;
-                        }
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if centered_action_button(
+                            if icon_button(
                                 ui,
-                                Some(VectorIcon::Close),
-                                "Fechar",
-                                with_alpha(pal.danger, 28),
-                                pal.danger,
-                                pal.danger,
-                                Vec2::new(72.0, 24.0),
-                                true,
+                                if stream.view.muted {
+                                    VectorIcon::VolumeMuted
+                                } else {
+                                    VectorIcon::VolumeOn
+                                },
+                                if stream.view.muted { "Ativar som" } else { "Mutar" },
+                                if stream.view.muted {
+                                    pal.danger
+                                } else {
+                                    pal.text_primary
+                                },
+                                stream.view.muted,
+                                Vec2::new(26.0, 24.0),
                             )
                             .clicked()
                             {
-                                close_clicked = true;
+                                stream.view.muted = !stream.view.muted;
+                                let _ = action_tx.send(UiAction::SetStreamVolume {
+                                    stream_id: stream.stream_id.clone(),
+                                    volume: stream.view.volume,
+                                    muted: stream.view.muted,
+                                });
                             }
+                            let vol_resp = ui.add(
+                                egui::Slider::new(&mut stream.view.volume, 0.0..=2.0)
+                                    .show_value(false)
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                            );
+                            if vol_resp.changed() {
+                                let _ = action_tx.send(UiAction::SetStreamVolume {
+                                    stream_id: stream.stream_id.clone(),
+                                    volume: stream.view.volume,
+                                    muted: stream.view.muted,
+                                });
+                            }
+
                             if centered_action_button(
                                 ui,
-                                Some(VectorIcon::Pin),
-                                "Topo",
-                                if pinned {
+                                Some(VectorIcon::Sliders),
+                                "Cor GPU",
+                                if stream.show_color_panel {
                                     with_alpha(pal.accent_primary, 36)
                                 } else {
                                     pal.bg_tertiary
                                 },
-                                if pinned {
+                                if stream.show_color_panel {
                                     pal.accent_primary
                                 } else {
                                     pal.border_subtle
                                 },
-                                if pinned {
+                                if stream.show_color_panel {
                                     pal.accent_primary
                                 } else {
-                                    pal.text_muted
+                                    pal.text_primary
                                 },
-                                Vec2::new(66.0, 24.0),
+                                Vec2::new(80.0, 24.0),
                                 true,
                             )
-                            .on_hover_text("Fixar sempre por cima do jogo")
                             .clicked()
                             {
-                                pin_toggled = true;
+                                stream.show_color_panel = !stream.show_color_panel;
                             }
-                        });
-                    });
 
-                    if stream.show_color_panel {
-                        ui.separator();
-                        render_inline_color_controls(ui, &mut stream.color, pal);
-                    }
-                });
+                            if icon_button(
+                                ui,
+                                VectorIcon::Mirror,
+                                "Espelhar",
+                                pal.accent_primary,
+                                stream.view.mirrored,
+                                Vec2::new(26.0, 24.0),
+                            )
+                            .clicked()
+                            {
+                                stream.view.mirrored = !stream.view.mirrored;
+                            }
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if centered_action_button(
+                                    ui,
+                                    Some(VectorIcon::Close),
+                                    "Fechar",
+                                    with_alpha(pal.danger, 28),
+                                    pal.danger,
+                                    pal.danger,
+                                    Vec2::new(72.0, 24.0),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    close_clicked = true;
+                                }
+                                if icon_button(
+                                    ui,
+                                    if is_popout_fs {
+                                        VectorIcon::ExitFullscreen
+                                    } else {
+                                        VectorIcon::Fullscreen
+                                    },
+                                    if is_popout_fs {
+                                        "Sair da Tela Cheia (F11 / Esc / duplo clique)"
+                                    } else {
+                                        "Tela Cheia (F11 / duplo clique)"
+                                    },
+                                    pal.accent_primary,
+                                    is_popout_fs,
+                                    Vec2::new(26.0, 24.0),
+                                )
+                                .clicked()
+                                {
+                                    fs_target = Some(!is_popout_fs);
+                                }
+                                if centered_action_button(
+                                    ui,
+                                    Some(VectorIcon::Pin),
+                                    "Topo",
+                                    if pinned {
+                                        with_alpha(pal.accent_primary, 36)
+                                    } else {
+                                        pal.bg_tertiary
+                                    },
+                                    if pinned {
+                                        pal.accent_primary
+                                    } else {
+                                        pal.border_subtle
+                                    },
+                                    if pinned {
+                                        pal.accent_primary
+                                    } else {
+                                        pal.text_muted
+                                    },
+                                    Vec2::new(66.0, 24.0),
+                                    true,
+                                )
+                                .on_hover_text("Fixar sempre por cima do jogo")
+                                .clicked()
+                                {
+                                    pin_toggled = true;
+                                }
+                            });
+                        });
+
+                        if stream.show_color_panel {
+                            ui.separator();
+                            render_inline_color_controls(ui, &mut stream.color, pal);
+                        }
+                    });
+            }
 
             egui::CentralPanel::default()
                 .frame(Frame::new().fill(Color32::BLACK).inner_margin(Margin::ZERO))
                 .show(vp_ctx, |ui| {
                     let rect = ui.available_rect_before_wrap();
+                    let video_resp = ui.allocate_rect(rect, egui::Sense::click());
+                    if video_resp.double_clicked() {
+                        fs_target = Some(!is_popout_fs);
+                    }
                     let drawn = paint_gpu_video_rect(
                         ui,
                         rect,
@@ -228,36 +274,47 @@ pub fn render_popout_viewports(
                         stream.view.paused,
                     );
                     if !drawn {
-                        ui.centered_and_justified(|ui| {
-                            ui.label(
-                                RichText::new("Aguardando quadro de video...")
-                                    .color(pal.text_muted),
-                            );
-                        });
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Aguardando quadro de video...",
+                            egui::FontId::proportional(13.0),
+                            pal.text_muted,
+                        );
                     }
 
-                    let bars = if stream.is_local {
-                        registry.get_local_audio_bars()
-                    } else {
-                        registry.get_stream_spectrum(&stream.stream_id)
-                    };
-                    let viz_rect = egui::Rect::from_min_size(
-                        egui::pos2(rect.left() + 10.0, rect.bottom() - 28.0),
-                        Vec2::new(72.0, 20.0),
-                    );
-                    paint_audio_visualizer(
-                        ui.painter(),
-                        viz_rect,
-                        &bars,
-                        pal.accent_primary,
-                        pal.accent_secondary,
-                    );
+                    if !is_popout_fs || near_bottom {
+                        let bars = if stream.is_local {
+                            registry.get_local_audio_bars()
+                        } else {
+                            registry.get_stream_spectrum(&stream.stream_id)
+                        };
+                        let viz_rect = egui::Rect::from_min_size(
+                            egui::pos2(rect.left() + 10.0, rect.bottom() - 28.0),
+                            Vec2::new(72.0, 20.0),
+                        );
+                        paint_audio_visualizer(
+                            ui.painter(),
+                            viz_rect,
+                            &bars,
+                            pal.accent_primary,
+                            pal.accent_secondary,
+                        );
+                    }
                 });
 
             if !stream.view.paused {
                 vp_ctx.request_repaint_after(std::time::Duration::from_millis(16));
             }
 
+            if let Some(next_fs) = fs_target {
+                if next_fs {
+                    state.popout_fullscreen.insert(stream_id.clone());
+                } else {
+                    state.popout_fullscreen.remove(&stream_id);
+                }
+                vp_ctx.send_viewport_cmd(ViewportCommand::Fullscreen(next_fs));
+            }
             if pin_toggled {
                 let next = !pinned;
                 state.popout_always_on_top.insert(stream_id.clone(), next);
@@ -275,6 +332,7 @@ pub fn render_popout_viewports(
 
     for id in to_close {
         state.popout_streams.remove(&id);
+        state.popout_fullscreen.remove(&id);
     }
 }
 

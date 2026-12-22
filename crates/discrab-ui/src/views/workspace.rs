@@ -23,6 +23,7 @@ use discrab_core::types::{
 };
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Returns `true` when the workspace is displayed on a vertical/portrait monitor
 /// or a narrow window, switching to the mobile-style layout (1-column stacked videos,
@@ -2245,11 +2246,13 @@ fn render_stream_grid(
 
     let mut toggle_focus: Option<String> = None;
     let mut toggle_popout: Option<String> = None;
+    let mut enter_fullscreen: Option<String> = None;
     let mut toggle_manual_local_pause = false;
     let mut stop_local_stream: Option<(u16, StreamSourceKind)> = None;
     let mut save_color: Option<(String, discrab_core::color::VideoColorSettings)> = None;
     let local_preview_suppressed = state.is_local_preview_suppressed();
     let manual_local_paused = state.manual_pause_self_preview;
+    let total_streams = state.streams.len();
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -2276,6 +2279,7 @@ fn render_stream_grid(
                             Vec2::new(tile_w, card_h),
                             is_focused,
                             is_popped,
+                            total_streams > 1 || is_focused,
                             local_preview_suppressed,
                             manual_local_paused,
                             registry,
@@ -2287,6 +2291,9 @@ fn render_stream_grid(
                         }
                         if outcome.want_popout {
                             toggle_popout = Some(stream.stream_id.clone());
+                        }
+                        if outcome.want_fullscreen {
+                            enter_fullscreen = Some(stream.stream_id.clone());
                         }
                         if outcome.want_toggle_local_pause {
                             toggle_manual_local_pause = true;
@@ -2343,11 +2350,387 @@ fn render_stream_grid(
             state.popout_streams.insert(id);
         }
     }
+
+    if let Some(id) = enter_fullscreen {
+        state.enter_stream_fullscreen(id);
+    }
+}
+
+/// Edge-to-edge native borderless Video Fullscreen player with auto-hiding translucent HUD.
+pub fn render_fullscreen_stream_view(
+    ctx: &egui::Context,
+    state: &mut DisCrabUiState,
+    registry: &Arc<GpuVideoRegistry>,
+    pal: &ResolvedPalette,
+    action_tx: &Sender<UiAction>,
+) {
+    let Some(target_id) = state.fullscreen_stream_id.clone() else {
+        return;
+    };
+    let Some(stream_idx) = state.streams.iter().position(|s| s.stream_id == target_id) else {
+        state.exit_fullscreen();
+        return;
+    };
+
+    let screen = ctx.screen_rect();
+    let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+    if let Some(pos) = pointer_pos {
+        let moved = state
+            .fullscreen_last_pointer_pos
+            .map(|prev| prev.distance(pos) > 1.5)
+            .unwrap_or(true);
+        if moved {
+            state.fullscreen_last_pointer_pos = Some(pos);
+            state.fullscreen_hud_last_active = Instant::now();
+        }
+    }
+
+    let near_edges = pointer_pos.is_some_and(|p| {
+        p.y <= screen.top() + 68.0 || p.y >= screen.bottom() - 96.0
+    });
+    let show_hud = state.streams[stream_idx].show_color_panel
+        || near_edges
+        || state.fullscreen_hud_last_active.elapsed().as_secs_f32() < 2.6;
+
+    let local_preview_suppressed = state.is_local_preview_suppressed();
+    let manual_local_paused = state.manual_pause_self_preview;
+    let mut exit_requested = false;
+    let mut toggle_manual_local_pause = false;
+    let mut save_color: Option<(String, discrab_core::color::VideoColorSettings)> = None;
+
+    egui::CentralPanel::default()
+        .frame(Frame::new().fill(Color32::BLACK).inner_margin(Margin::ZERO))
+        .show(ctx, |ui| {
+            let video_rect = ui.available_rect_before_wrap();
+            let video_resp = ui.allocate_rect(video_rect, egui::Sense::click());
+            if video_resp.double_clicked() {
+                exit_requested = true;
+            }
+
+            let stream = &state.streams[stream_idx];
+            let suppress_this_local = stream.is_local && local_preview_suppressed;
+            if suppress_this_local {
+                ui.painter().text(
+                    video_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Previa local pausada (0% GPU)\nTransmissao segue normal para seus amigos",
+                    egui::FontId::proportional(15.0),
+                    pal.text_muted,
+                );
+            } else {
+                let drawn = paint_gpu_video_rect(
+                    ui,
+                    video_rect,
+                    registry,
+                    &stream.stream_id,
+                    format!("main::{}", stream.stream_id),
+                    stream.color,
+                    stream.view.mirrored,
+                    stream.view.paused,
+                );
+                if !drawn {
+                    ui.painter().text(
+                        video_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        if stream.is_local {
+                            "Aguardando quadros de video local..."
+                        } else {
+                            "Recebendo stream P2P QUIC..."
+                        },
+                        egui::FontId::proportional(15.0),
+                        pal.text_muted,
+                    );
+                }
+            }
+        });
+
+    if show_hud {
+        let stream = &mut state.streams[stream_idx];
+
+        // Top floating header bar
+        egui::Area::new(egui::Id::new("discrab_fullscreen_top_hud"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(screen.left() + 16.0, screen.top() + 14.0))
+            .show(ctx, |ui| {
+                let bar_w = (screen.width() - 32.0).max(280.0);
+                Frame::new()
+                    .fill(with_alpha(pal.bg_secondary, 224))
+                    .stroke(Stroke::new(1.0, with_alpha(pal.border_subtle, 210)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(12, 7))
+                    .show(ui, |ui| {
+                        ui.set_min_width(bar_w - 26.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let badge = match stream.descriptor.kind {
+                                StreamSourceKind::Screen => "TELA",
+                                StreamSourceKind::Window => "JANELA",
+                                StreamSourceKind::Webcam => "CAM",
+                                StreamSourceKind::CaptureCard => "HDMI",
+                            };
+                            Frame::new()
+                                .fill(with_alpha(pal.accent_primary, 36))
+                                .stroke(Stroke::new(1.0, with_alpha(pal.accent_primary, 130)))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(badge)
+                                            .size(10.0)
+                                            .strong()
+                                            .color(pal.accent_primary),
+                                    );
+                                });
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} • {} • {}p{}",
+                                    stream.descriptor.title,
+                                    stream.descriptor.owner_nickname,
+                                    stream.descriptor.height,
+                                    stream.descriptor.fps
+                                ))
+                                .size(12.5)
+                                .strong()
+                                .color(pal.text_primary),
+                            );
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if centered_action_button(
+                                    ui,
+                                    Some(VectorIcon::ExitFullscreen),
+                                    "Sair da Tela Cheia (Esc)",
+                                    with_alpha(pal.accent_primary, 32),
+                                    pal.accent_primary,
+                                    pal.text_primary,
+                                    Vec2::new(178.0, 28.0),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    exit_requested = true;
+                                }
+                            });
+                        });
+                    });
+            });
+
+        // Bottom floating controls pill (+ inline GPU color controls when expanded)
+        egui::Area::new(egui::Id::new("discrab_fullscreen_bottom_hud"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -18.0))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(with_alpha(pal.bg_secondary, 232))
+                    .stroke(Stroke::new(1.0, with_alpha(pal.border_subtle, 220)))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(14, 9))
+                    .show(ui, |ui| {
+                        if stream.show_color_panel {
+                            ui.set_max_width((screen.width() - 48.0).clamp(320.0, 560.0));
+                            if render_inline_color_controls(ui, &mut stream.color, pal) {
+                                save_color = Some((stream.stream_id.clone(), stream.color));
+                            }
+                            ui.separator();
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+
+                            let bars = if stream.is_local {
+                                registry.get_local_audio_bars()
+                            } else {
+                                registry.get_stream_spectrum(&stream.stream_id)
+                            };
+                            let (viz_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(64.0, 20.0), egui::Sense::hover());
+                            paint_audio_visualizer(
+                                ui.painter(),
+                                viz_rect,
+                                &bars,
+                                pal.accent_primary,
+                                pal.accent_secondary,
+                            );
+
+                            if !stream.is_local {
+                                if icon_button(
+                                    ui,
+                                    if stream.view.muted {
+                                        VectorIcon::VolumeMuted
+                                    } else {
+                                        VectorIcon::VolumeOn
+                                    },
+                                    if stream.view.muted { "Ativar som" } else { "Mutar" },
+                                    if stream.view.muted {
+                                        pal.danger
+                                    } else {
+                                        pal.text_primary
+                                    },
+                                    stream.view.muted,
+                                    Vec2::new(28.0, 26.0),
+                                )
+                                .clicked()
+                                {
+                                    stream.view.muted = !stream.view.muted;
+                                    let _ = action_tx.send(UiAction::SetStreamVolume {
+                                        stream_id: stream.stream_id.clone(),
+                                        volume: stream.view.volume,
+                                        muted: stream.view.muted,
+                                    });
+                                }
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut stream.view.volume, 0.0..=2.0)
+                                            .show_value(false),
+                                    )
+                                    .changed()
+                                {
+                                    let _ = action_tx.send(UiAction::SetStreamVolume {
+                                        stream_id: stream.stream_id.clone(),
+                                        volume: stream.view.volume,
+                                        muted: stream.view.muted,
+                                    });
+                                }
+                            } else if centered_action_button(
+                                ui,
+                                Some(if manual_local_paused {
+                                    VectorIcon::Eye
+                                } else {
+                                    VectorIcon::EyeOff
+                                }),
+                                if manual_local_paused {
+                                    "Ver Previa"
+                                } else {
+                                    "0% GPU"
+                                },
+                                if manual_local_paused {
+                                    with_alpha(pal.accent_primary, 36)
+                                } else {
+                                    pal.bg_tertiary
+                                },
+                                if manual_local_paused {
+                                    pal.accent_primary
+                                } else {
+                                    pal.border_subtle
+                                },
+                                if manual_local_paused {
+                                    pal.accent_primary
+                                } else {
+                                    pal.text_muted
+                                },
+                                Vec2::new(92.0, 26.0),
+                                true,
+                            )
+                            .clicked()
+                            {
+                                toggle_manual_local_pause = true;
+                            }
+
+                            if icon_button(
+                                ui,
+                                if stream.view.paused {
+                                    VectorIcon::Play
+                                } else {
+                                    VectorIcon::Pause
+                                },
+                                if stream.view.paused {
+                                    "Retomar"
+                                } else {
+                                    "Pausar visualizacao"
+                                },
+                                pal.accent_primary,
+                                stream.view.paused,
+                                Vec2::new(28.0, 26.0),
+                            )
+                            .clicked()
+                            {
+                                stream.view.paused = !stream.view.paused;
+                            }
+
+                            if icon_button(
+                                ui,
+                                VectorIcon::Mirror,
+                                "Espelhar horizontalmente",
+                                pal.accent_primary,
+                                stream.view.mirrored,
+                                Vec2::new(28.0, 26.0),
+                            )
+                            .clicked()
+                            {
+                                stream.view.mirrored = !stream.view.mirrored;
+                            }
+
+                            if centered_action_button(
+                                ui,
+                                Some(VectorIcon::Sliders),
+                                "Cor GPU",
+                                if stream.show_color_panel {
+                                    with_alpha(pal.accent_primary, 36)
+                                } else {
+                                    pal.bg_tertiary
+                                },
+                                if stream.show_color_panel {
+                                    pal.accent_primary
+                                } else {
+                                    pal.border_subtle
+                                },
+                                if stream.show_color_panel {
+                                    pal.accent_primary
+                                } else {
+                                    pal.text_primary
+                                },
+                                Vec2::new(84.0, 26.0),
+                                true,
+                            )
+                            .clicked()
+                            {
+                                stream.show_color_panel = !stream.show_color_panel;
+                            }
+
+                            if !stream.is_local
+                                && ui
+                                    .small_button("PLI")
+                                    .on_hover_text("Solicitar Keyframe IDR imediato")
+                                    .clicked()
+                            {
+                                let _ = action_tx.send(UiAction::RequestKeyframe {
+                                    peer_id: stream.descriptor.owner_peer_id.clone(),
+                                    wire_stream_id: stream.descriptor.wire_stream_id,
+                                });
+                            }
+
+                            if icon_button(
+                                ui,
+                                VectorIcon::ExitFullscreen,
+                                "Sair da Tela Cheia (Esc / F11)",
+                                pal.accent_primary,
+                                true,
+                                Vec2::new(28.0, 26.0),
+                            )
+                            .clicked()
+                            {
+                                exit_requested = true;
+                            }
+                        });
+                    });
+            });
+    }
+
+    if toggle_manual_local_pause {
+        state.manual_pause_self_preview = !state.manual_pause_self_preview;
+    }
+    if let Some((key, col)) = save_color {
+        state.config.set_color_settings(&key, col);
+        let _ = action_tx.send(UiAction::SaveConfig(state.config.clone()));
+    }
+    if exit_requested {
+        state.exit_fullscreen();
+    }
 }
 
 struct StreamCardOutcome {
     want_focus: bool,
     want_popout: bool,
+    want_fullscreen: bool,
     want_toggle_local_pause: bool,
     want_stop_local: bool,
     color_changed: bool,
@@ -2360,6 +2743,7 @@ fn render_stream_card(
     size: Vec2,
     is_focused: bool,
     is_popped: bool,
+    show_focus_btn: bool,
     local_preview_suppressed: bool,
     manual_local_paused: bool,
     registry: &Arc<GpuVideoRegistry>,
@@ -2369,6 +2753,7 @@ fn render_stream_card(
     let mut out = StreamCardOutcome {
         want_focus: false,
         want_popout: false,
+        want_fullscreen: false,
         want_toggle_local_pause: false,
         want_stop_local: false,
         color_changed: false,
@@ -2398,7 +2783,9 @@ fn render_stream_card(
                     Vec2::new(ui.available_width(), header_h),
                     egui::Sense::hover(),
                 );
-                let right_controls_w = if stream.is_local { 134.0 } else { 66.0 };
+                let right_controls_w = (if stream.is_local { 68.0 } else { 0.0 })
+                    + 64.0
+                    + if show_focus_btn { 30.0 } else { 0.0 };
                 let left_rect = egui::Rect::from_min_max(
                     header_rect.min,
                     egui::pos2(
@@ -2452,7 +2839,7 @@ fn render_stream_card(
                     });
                 });
 
-                // Right: crisp vector buttons (Stop for local, Focus, Pop-Out)
+                // Right: crisp vector buttons (Stop for local, Fullscreen, Pop-Out, optional Grid Focus)
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right_rect), |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -2475,6 +2862,18 @@ fn render_stream_card(
                         }
                         if icon_button(
                             ui,
+                            VectorIcon::Fullscreen,
+                            "Tela Cheia (duplo clique no video ou F11)",
+                            pal.accent_primary,
+                            false,
+                            Vec2::new(26.0, 24.0),
+                        )
+                        .clicked()
+                        {
+                            out.want_fullscreen = true;
+                        }
+                        if icon_button(
+                            ui,
                             VectorIcon::PopOut,
                             "Abrir em janela Pop-Out separada",
                             pal.accent_primary,
@@ -2485,38 +2884,43 @@ fn render_stream_card(
                         {
                             out.want_popout = true;
                         }
-                        if icon_button(
-                            ui,
-                            if is_focused {
-                                VectorIcon::Grid
-                            } else {
-                                VectorIcon::Focus
-                            },
-                            if is_focused {
-                                "Voltar para grade"
-                            } else {
-                                "Focar esta tela"
-                            },
-                            pal.accent_primary,
-                            is_focused,
-                            Vec2::new(26.0, 24.0),
-                        )
-                        .clicked()
-                        {
-                            out.want_focus = true;
+                        if show_focus_btn {
+                            if icon_button(
+                                ui,
+                                if is_focused {
+                                    VectorIcon::Grid
+                                } else {
+                                    VectorIcon::Focus
+                                },
+                                if is_focused {
+                                    "Voltar para grade"
+                                } else {
+                                    "Focar na grade"
+                                },
+                                pal.accent_primary,
+                                is_focused,
+                                Vec2::new(26.0, 24.0),
+                            )
+                            .clicked()
+                            {
+                                out.want_focus = true;
+                            }
                         }
                     });
                 });
 
                 ui.add_space(4.0);
 
-                // Video viewport
+                // Video viewport (double-click enters true borderless fullscreen!)
                 let reserved_bottom = if stream.show_color_panel { 134.0 } else { 36.0 };
                 let video_h = (ui.available_height() - reserved_bottom).max(110.0);
-                let (video_rect, _) = ui.allocate_exact_size(
+                let (video_rect, video_resp) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width(), video_h),
                     egui::Sense::click(),
                 );
+                if video_resp.double_clicked() {
+                    out.want_fullscreen = true;
+                }
                 ui.painter()
                     .rect_filled(video_rect, CornerRadius::same(8), Color32::BLACK);
 
