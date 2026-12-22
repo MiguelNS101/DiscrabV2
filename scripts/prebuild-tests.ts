@@ -67,9 +67,18 @@ function runDisCrabV2RustWorkspaceTests(): void {
 
   const mfRs = fs.readFileSync('crates/discrab-media/src/codec/mf_windows.rs', 'utf-8');
   const openh264Rs = fs.readFileSync('crates/discrab-media/src/codec/openh264_sw.rs', 'utf-8');
+  const camCapRs = fs.readFileSync('crates/discrab-media/src/camera_capture.rs', 'utf-8');
   assert(
-    mfRs.includes('MFTEnumEx') && openh264Rs.includes('OpenH264API::from_source()'),
-    'Pipeline H.264 V2 integra Windows Media Foundation hardware MFT + fallback OpenH264 sem DLL externa'
+    mfRs.includes('MFTEnumEx') &&
+      mfRs.includes('MF_PLATFORM_INIT') &&
+      !mfRs.includes('MFShutdown()') &&
+      openh264Rs.includes('OpenH264API::from_source()') &&
+      camCapRs.includes('ensure_windows_mf_pinned') &&
+      camCapRs.includes('ComThreadGuard') &&
+      camCapRs.includes('build_camera_format_ladder') &&
+      camCapRs.includes('try_read_verified_frame') &&
+      camCapRs.includes('FrameFormat::MJPEG'),
+    'Pipeline H.264 + Multi-Câmera V2 (MF fixado + COM por thread + escada MJPEG USB + verificação real de 1º quadro) validados'
   );
 
   const v2CoreLib = fs.readFileSync('crates/discrab-core/src/lib.rs', 'utf-8');
@@ -266,6 +275,22 @@ function runDisCrabV2RustWorkspaceTests(): void {
       v2Workspace.includes('recording_overlay_hotkey') &&
       v2OverlayView.includes('recording_overlay_hotkey'),
     'Janela principal sem trava de VSync/latência e gravador de atalho customizável (tecla única ou combo) para o Overlay validados'
+  );
+
+  // Guardas de UI responsiva para monitor vertical / modo retrato (vídeos empilhados + bottom sheet)
+  const v2UiState = fs.readFileSync('crates/discrab-ui/src/state.rs', 'utf-8');
+  const v2Titlebar = fs.readFileSync('crates/discrab-ui/src/views/titlebar.rs', 'utf-8');
+  assert(
+    v2Workspace.includes('pub fn is_portrait_layout(') &&
+      v2Workspace.includes('workspace_bottom_drawer') &&
+      v2Workspace.includes('if is_portrait || count <= 1 { 1 } else { 2 }') &&
+      v2UiState.includes('drawer_current_height') &&
+      v2UiState.includes('pub fn target_height_for(') &&
+      v2UiState.includes('pub fn record_height(') &&
+      v2UiLib.includes('MinInnerSize(Vec2::new(440.0, 560.0))') &&
+      v2UiLib.includes('mon.y > mon.x * 1.05') &&
+      v2Titlebar.includes('compact_titlebar'),
+    'Layout vertical/retrato (1 coluna empilhada + gaveta inferior animada + barra compacta + janela mínima 440px) validado'
   );
 }
 

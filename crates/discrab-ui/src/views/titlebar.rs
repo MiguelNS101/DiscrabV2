@@ -39,30 +39,53 @@ pub fn render_titlebar(
     );
 
     let inner_rect = rect.shrink2(Vec2::new(12.0, 4.0));
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+    let total_w = inner_rect.width();
+    let compact_titlebar = state.in_room && total_w < 640.0;
+    let ultra_narrow = state.in_room && total_w < 510.0;
+    let right_controls_w = if state.in_room { 244.0 } else { 184.0 };
+    let left_rect = Rect::from_min_max(
+        inner_rect.min,
+        egui::pos2(
+            (inner_rect.max.x - right_controls_w - 6.0).max(inner_rect.min.x + 80.0),
+            inner_rect.max.y,
+        ),
+    );
+    let right_rect = Rect::from_min_max(
+        egui::pos2(left_rect.max.x + 4.0, inner_rect.min.y),
+        inner_rect.max,
+    );
+
+    // Left: Embedded DisCrab logo + brand label + responsive live room pill
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+        ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
         ui.horizontal_centered(|ui| {
-            // Left: Embedded DisCrab logo + brand label
             if let Some(tex) = brand_logo {
                 ui.add(egui::Image::new((tex.id(), Vec2::splat(22.0))));
             }
-            ui.label(
-                RichText::new("DisCrab V2")
-                    .strong()
-                    .size(13.5)
-                    .color(pal.text_primary),
-            );
-            ui.label(
-                RichText::new(format!("v{APP_VERSION}"))
-                    .size(10.5)
-                    .color(pal.accent_primary),
-            );
+            if !ultra_narrow {
+                ui.label(
+                    RichText::new("DisCrab V2")
+                        .strong()
+                        .size(13.5)
+                        .color(pal.text_primary),
+                );
+            }
+            if !compact_titlebar {
+                ui.label(
+                    RichText::new(format!("v{APP_VERSION}"))
+                        .size(10.5)
+                        .color(pal.accent_primary),
+                );
+            }
 
             if state.in_room {
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(4.0);
+                if !ultra_narrow {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                }
 
-                // Live room pill
+                // Live room pill (gracefully compacts on vertical/narrow windows)
                 Frame::new()
                     .fill(pal.bg_tertiary)
                     .stroke(Stroke::new(1.0, pal.border_subtle))
@@ -76,16 +99,35 @@ pub fn render_titlebar(
                             } else {
                                 pal.accent_primary
                             };
-                            let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                            let (dot_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
                             ui.painter().circle_filled(dot_r.center(), 3.2, dot_color);
+                            let name_max_w = if ultra_narrow {
+                                (ui.available_width() - 62.0).max(48.0)
+                            } else if compact_titlebar {
+                                (ui.available_width() - 78.0).max(60.0)
+                            } else {
+                                220.0
+                            };
+                            ui.scope(|ui| {
+                                ui.set_max_width(name_max_w.min(220.0));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&state.active_room_name)
+                                            .strong()
+                                            .size(11.5)
+                                            .color(pal.text_primary),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                            let online_txt = if ultra_narrow {
+                                format!("• {}", state.peer_count)
+                            } else {
+                                format!("• {} online", state.peer_count)
+                            };
                             ui.label(
-                                RichText::new(&state.active_room_name)
-                                    .strong()
-                                    .size(11.5)
-                                    .color(pal.text_primary),
-                            );
-                            ui.label(
-                                RichText::new(format!("• {} online", state.peer_count))
+                                RichText::new(online_txt)
                                     .size(11.0)
                                     .color(if state.peer_count > 0 {
                                         pal.success
@@ -93,7 +135,7 @@ pub fn render_titlebar(
                                         pal.text_muted
                                     }),
                             );
-                            if state.memory_mb > 0.1 {
+                            if !compact_titlebar && state.memory_mb > 0.1 {
                                 ui.label(
                                     RichText::new(format!("• {:.0} MB", state.memory_mb))
                                         .size(10.5)
@@ -103,11 +145,14 @@ pub fn render_titlebar(
                         });
                     });
             }
+        });
+    });
 
-            // Right-aligned toolbar & native vector OS window controls
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let win_btn_sz = Vec2::new(28.0, 24.0);
+    // Right-aligned toolbar & native vector OS window controls (never collides with left content)
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let win_btn_sz = Vec2::new(28.0, 24.0);
 
                 // Close
                 if icon_button(
@@ -242,7 +287,6 @@ pub fn render_titlebar(
                         let _ = action_tx.send(UiAction::CheckForUpdates);
                     }
                 }
-            });
         });
     });
 }

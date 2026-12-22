@@ -642,15 +642,16 @@ async fn run_controller(
                 }
 
                 let wire_id = next_camera_stream_id.fetch_add(1, Ordering::Relaxed) as u16;
+                let (w, h) = resolution.dimensions();
                 let (frame_tx, frame_rx) = crossbeam_channel::bounded::<RawVideoFrame>(3);
-                match camera_manager.start_camera(wire_id, device_index, fps.value(), frame_tx) {
+                match camera_manager.start_camera(wire_id, device_index, w, h, fps.value(), frame_tx)
+                {
                     Ok(()) => {
                         active_cameras.insert(device_index, wire_id);
                         let _ = event_tx.send(UiEvent::CameraBroadcastState {
                             device_index,
                             wire_stream_id: Some(wire_id),
                         });
-                        let (w, h) = resolution.dimensions();
                         let desc = StreamDescriptor {
                             id: local_stream_key(wire_id),
                             owner_peer_id: "local".into(),

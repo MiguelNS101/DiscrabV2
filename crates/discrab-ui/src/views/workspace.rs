@@ -24,6 +24,15 @@ use discrab_core::types::{
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
 use std::sync::Arc;
 
+/// Returns `true` when the workspace is displayed on a vertical/portrait monitor
+/// or a narrow window, switching to the mobile-style layout (1-column stacked videos,
+/// bottom-docked Chat/Config drawer, and compact 2-row top bar).
+pub fn is_portrait_layout(screen_rect: egui::Rect) -> bool {
+    let w = screen_rect.width();
+    let h = screen_rect.height();
+    h > w * 1.05 || w < 820.0
+}
+
 pub fn render_workspace(
     ctx: &egui::Context,
     state: &mut DisCrabUiState,
@@ -32,6 +41,10 @@ pub fn render_workspace(
     action_tx: &Sender<UiAction>,
     brand_logo: Option<&egui::TextureHandle>,
 ) {
+    let screen_rect = ctx.screen_rect();
+    let is_portrait = is_portrait_layout(screen_rect);
+    let top_bar_compact = is_portrait || screen_rect.width() < 860.0;
+
     let view_entering = state.anim.view_entering_room && state.anim.view_t < 0.999;
     let topbar_ease = if view_entering {
         ease_out_cubic((state.anim.view_t / 0.65).clamp(0.0, 1.0))
@@ -53,8 +66,9 @@ pub fn render_workspace(
         )
         .show(ctx, |ui| {
             if topbar_ease < 0.999 {
+                let anim_bar_h = if top_bar_compact { 66.0 } else { 32.0 };
                 let (bar_rect, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), 32.0),
+                    Vec2::new(ui.available_width(), anim_bar_h),
                     egui::Sense::hover(),
                 );
                 let shifted = bar_rect.translate(Vec2::new(0.0, -(1.0 - topbar_ease) * 10.0));
@@ -65,14 +79,22 @@ pub fn render_workspace(
                         .intersect(ui.clip_rect()),
                 );
                 child_ui.multiply_opacity(topbar_ease);
-                render_simplified_top_bar(&mut child_ui, state, registry, pal, action_tx);
+                render_simplified_top_bar(
+                    &mut child_ui,
+                    state,
+                    registry,
+                    pal,
+                    action_tx,
+                    is_portrait,
+                );
             } else {
-                render_simplified_top_bar(ui, state, registry, pal, action_tx);
+                render_simplified_top_bar(ui, state, registry, pal, action_tx, is_portrait);
             }
         });
 
-    // Animated Right Drawer (Transmitir & Opcoes / Chat P2P): smooth slide-in, slide-out,
-    // width morph between tabs, and directional crossfade without squishing inner content.
+    // Animated Workspace Drawer (Transmitir & Opcoes / Chat P2P):
+    // - Landscape monitor: docked on the right (`SidePanel::right`)
+    // - Portrait / Vertical monitor: docked at the bottom (`TopBottomPanel::bottom`), mobile bottom-sheet style
     let open_t = state.anim.drawer_open_t;
     let open_ease = ease_out_cubic(open_t);
     let tab_ease = ease_out_cubic(state.anim.drawer_tab_t);
@@ -84,103 +106,255 @@ pub fn render_workspace(
     let show_drawer = drawer_to_render != ActiveDrawer::None && open_t > 0.001;
 
     if show_drawer {
-        let target_w = state.anim.target_width_for(drawer_to_render);
-        let is_drawer_animating = (state.active_drawer != ActiveDrawer::None && open_t < 0.999)
-            || (state.active_drawer == ActiveDrawer::None && open_t > 0.001)
-            || (state.active_drawer != ActiveDrawer::None
-                && (state.anim.drawer_current_width - target_w).abs() > 0.5)
-            || state.anim.drawer_tab_t < 0.999;
+        if is_portrait {
+            let max_drawer_h = (screen_rect.height() * 0.56).clamp(240.0, 620.0);
+            let target_h = state
+                .anim
+                .target_height_for(drawer_to_render)
+                .min(max_drawer_h);
+            let current_h = state.anim.drawer_current_height.min(max_drawer_h);
+            let is_drawer_animating = (state.active_drawer != ActiveDrawer::None && open_t < 0.999)
+                || (state.active_drawer == ActiveDrawer::None && open_t > 0.001)
+                || (state.active_drawer != ActiveDrawer::None
+                    && (current_h - target_h).abs() > 0.5)
+                || state.anim.drawer_tab_t < 0.999;
 
-        if is_drawer_animating {
-            let animated_w = (state.anim.drawer_current_width * open_ease).max(1.0);
-            let border_alpha = (open_ease * 255.0).round().clamp(0.0, 255.0) as u8;
-            egui::SidePanel::right("workspace_right_drawer")
-                .resizable(false)
-                .exact_width(animated_w)
-                .frame(
-                    Frame::new()
-                        .fill(pal.bg_secondary)
-                        .stroke(Stroke::new(1.0, with_alpha(pal.border_subtle, border_alpha)))
-                        .inner_margin(Margin::ZERO),
-                )
-                .show(ctx, |ui| {
-                    let panel_rect = ui.max_rect();
-                    ui.set_min_size(panel_rect.size());
+            if is_drawer_animating {
+                let animated_h = (current_h * open_ease).max(1.0);
+                let border_alpha = (open_ease * 255.0).round().clamp(0.0, 255.0) as u8;
+                egui::TopBottomPanel::bottom("workspace_bottom_drawer")
+                    .resizable(false)
+                    .exact_height(animated_h)
+                    .frame(
+                        Frame::new()
+                            .fill(pal.bg_secondary)
+                            .stroke(Stroke::new(
+                                1.0,
+                                with_alpha(pal.border_subtle, border_alpha),
+                            ))
+                            .inner_margin(Margin::ZERO),
+                    )
+                    .show(ctx, |ui| {
+                        let panel_rect = ui.max_rect();
+                        ui.set_min_size(panel_rect.size());
 
-                    let inner_w = (state.anim.drawer_current_width - 24.0).max(276.0);
-                    let inner_h = (panel_rect.height() - 24.0).max(60.0);
-                    let slide_x = (1.0 - open_ease) * 24.0
-                        + (1.0 - tab_ease) * 20.0 * state.anim.drawer_tab_dir;
-                    let inner_rect = egui::Rect::from_min_size(
-                        egui::pos2(panel_rect.left() + 12.0 + slide_x, panel_rect.top() + 12.0),
-                        Vec2::new(inner_w, inner_h),
-                    );
-
-                    let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
-                    child_ui.set_clip_rect(panel_rect.intersect(ui.clip_rect()));
-                    let content_alpha = (open_ease * (0.20 + 0.80 * tab_ease)).clamp(0.0, 1.0);
-                    child_ui.multiply_opacity(content_alpha);
-
-                    match drawer_to_render {
-                        ActiveDrawer::Broadcast => render_broadcast_drawer(
-                            &mut child_ui,
-                            state,
-                            registry,
-                            pal,
-                            action_tx,
-                        ),
-                        ActiveDrawer::Chat => {
-                            render_chat_drawer(&mut child_ui, state, pal, action_tx)
-                        }
-                        ActiveDrawer::None => {}
-                    }
-
-                    // Subtle accent edge gleam along the sliding border that dissolves as it settles
-                    let motion_intensity =
-                        ((1.0 - open_ease).max(1.0 - tab_ease)).clamp(0.0, 1.0);
-                    let gleam_alpha = (motion_intensity * open_ease * 190.0)
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
-                    if gleam_alpha > 0 {
-                        let edge_rect = egui::Rect::from_min_max(
-                            panel_rect.min,
-                            egui::pos2(panel_rect.left() + 2.0, panel_rect.bottom()),
+                        // Subtle mobile-sheet grab handle pill centered near the top border
+                        let handle_alpha = (open_ease * 165.0).round().clamp(0.0, 255.0) as u8;
+                        let handle_rect = egui::Rect::from_center_size(
+                            egui::pos2(panel_rect.center().x, panel_rect.top() + 7.0),
+                            Vec2::new(38.0, 3.5),
                         );
                         ui.painter().rect_filled(
-                            edge_rect,
-                            CornerRadius::ZERO,
-                            with_alpha(pal.accent_primary, gleam_alpha),
+                            handle_rect,
+                            CornerRadius::same(2),
+                            with_alpha(pal.text_muted, handle_alpha),
                         );
-                    }
-                });
+
+                        let inner_w = (panel_rect.width() - 24.0).max(260.0);
+                        let inner_h = (current_h - 26.0).max(120.0);
+                        let slide_y = (1.0 - open_ease) * 24.0;
+                        let slide_x = (1.0 - tab_ease) * 20.0 * state.anim.drawer_tab_dir;
+                        let inner_rect = egui::Rect::from_min_size(
+                            egui::pos2(
+                                panel_rect.left() + 12.0 + slide_x,
+                                panel_rect.top() + 14.0 + slide_y,
+                            ),
+                            Vec2::new(inner_w, inner_h),
+                        );
+
+                        let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
+                        child_ui.set_clip_rect(panel_rect.intersect(ui.clip_rect()));
+                        let content_alpha =
+                            (open_ease * (0.20 + 0.80 * tab_ease)).clamp(0.0, 1.0);
+                        child_ui.multiply_opacity(content_alpha);
+
+                        match drawer_to_render {
+                            ActiveDrawer::Broadcast => render_broadcast_drawer(
+                                &mut child_ui,
+                                state,
+                                registry,
+                                pal,
+                                action_tx,
+                            ),
+                            ActiveDrawer::Chat => {
+                                render_chat_drawer(&mut child_ui, state, pal, action_tx)
+                            }
+                            ActiveDrawer::None => {}
+                        }
+
+                        // Top accent gleam along the rising bottom-sheet edge
+                        let motion_intensity =
+                            ((1.0 - open_ease).max(1.0 - tab_ease)).clamp(0.0, 1.0);
+                        let gleam_alpha = (motion_intensity * open_ease * 195.0)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        if gleam_alpha > 0 {
+                            let edge_rect = egui::Rect::from_min_max(
+                                panel_rect.min,
+                                egui::pos2(panel_rect.right(), panel_rect.top() + 2.0),
+                            );
+                            ui.painter().rect_filled(
+                                edge_rect,
+                                CornerRadius::ZERO,
+                                with_alpha(pal.accent_primary, gleam_alpha),
+                            );
+                        }
+                    });
+            } else {
+                let resp = egui::TopBottomPanel::bottom("workspace_bottom_drawer")
+                    .resizable(true)
+                    .default_height(target_h)
+                    .min_height(220.0)
+                    .max_height(max_drawer_h)
+                    .frame(
+                        Frame::new()
+                            .fill(pal.bg_secondary)
+                            .stroke(Stroke::new(1.0, pal.border_subtle))
+                            .inner_margin(Margin {
+                                left: 12,
+                                right: 12,
+                                top: 6,
+                                bottom: 10,
+                            }),
+                    )
+                    .show(ctx, |ui| {
+                        // Centered mobile-style drag handle indicator
+                        let (handle_row, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 8.0),
+                            egui::Sense::hover(),
+                        );
+                        let handle_rect = egui::Rect::from_center_size(
+                            handle_row.center(),
+                            Vec2::new(38.0, 3.5),
+                        );
+                        ui.painter().rect_filled(
+                            handle_rect,
+                            CornerRadius::same(2),
+                            with_alpha(pal.text_muted, 130),
+                        );
+
+                        match drawer_to_render {
+                            ActiveDrawer::Broadcast => {
+                                render_broadcast_drawer(ui, state, registry, pal, action_tx)
+                            }
+                            ActiveDrawer::Chat => render_chat_drawer(ui, state, pal, action_tx),
+                            ActiveDrawer::None => {}
+                        }
+                    });
+                let actual_h = resp.response.rect.height();
+                if actual_h >= 220.0 {
+                    state
+                        .anim
+                        .record_height(drawer_to_render, actual_h, max_drawer_h);
+                }
+            }
         } else {
-            let resp = egui::SidePanel::right("workspace_right_drawer")
-                .resizable(true)
-                .default_width(target_w)
-                .min_width(300.0)
-                .max_width(480.0)
-                .frame(
-                    Frame::new()
-                        .fill(pal.bg_secondary)
-                        .stroke(Stroke::new(1.0, pal.border_subtle))
-                        .inner_margin(Margin::same(12)),
-                )
-                .show(ctx, |ui| match drawer_to_render {
-                    ActiveDrawer::Broadcast => {
-                        render_broadcast_drawer(ui, state, registry, pal, action_tx)
-                    }
-                    ActiveDrawer::Chat => render_chat_drawer(ui, state, pal, action_tx),
-                    ActiveDrawer::None => {}
-                });
-            let actual_w = resp.response.rect.width();
-            if actual_w >= 300.0 {
-                state.anim.record_width(drawer_to_render, actual_w);
+            let target_w = state.anim.target_width_for(drawer_to_render);
+            let is_drawer_animating = (state.active_drawer != ActiveDrawer::None && open_t < 0.999)
+                || (state.active_drawer == ActiveDrawer::None && open_t > 0.001)
+                || (state.active_drawer != ActiveDrawer::None
+                    && (state.anim.drawer_current_width - target_w).abs() > 0.5)
+                || state.anim.drawer_tab_t < 0.999;
+
+            if is_drawer_animating {
+                let animated_w = (state.anim.drawer_current_width * open_ease).max(1.0);
+                let border_alpha = (open_ease * 255.0).round().clamp(0.0, 255.0) as u8;
+                egui::SidePanel::right("workspace_right_drawer")
+                    .resizable(false)
+                    .exact_width(animated_w)
+                    .frame(
+                        Frame::new()
+                            .fill(pal.bg_secondary)
+                            .stroke(Stroke::new(
+                                1.0,
+                                with_alpha(pal.border_subtle, border_alpha),
+                            ))
+                            .inner_margin(Margin::ZERO),
+                    )
+                    .show(ctx, |ui| {
+                        let panel_rect = ui.max_rect();
+                        ui.set_min_size(panel_rect.size());
+
+                        let inner_w = (state.anim.drawer_current_width - 24.0).max(276.0);
+                        let inner_h = (panel_rect.height() - 24.0).max(60.0);
+                        let slide_x = (1.0 - open_ease) * 24.0
+                            + (1.0 - tab_ease) * 20.0 * state.anim.drawer_tab_dir;
+                        let inner_rect = egui::Rect::from_min_size(
+                            egui::pos2(panel_rect.left() + 12.0 + slide_x, panel_rect.top() + 12.0),
+                            Vec2::new(inner_w, inner_h),
+                        );
+
+                        let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
+                        child_ui.set_clip_rect(panel_rect.intersect(ui.clip_rect()));
+                        let content_alpha =
+                            (open_ease * (0.20 + 0.80 * tab_ease)).clamp(0.0, 1.0);
+                        child_ui.multiply_opacity(content_alpha);
+
+                        match drawer_to_render {
+                            ActiveDrawer::Broadcast => render_broadcast_drawer(
+                                &mut child_ui,
+                                state,
+                                registry,
+                                pal,
+                                action_tx,
+                            ),
+                            ActiveDrawer::Chat => {
+                                render_chat_drawer(&mut child_ui, state, pal, action_tx)
+                            }
+                            ActiveDrawer::None => {}
+                        }
+
+                        // Subtle accent edge gleam along the sliding border that dissolves as it settles
+                        let motion_intensity =
+                            ((1.0 - open_ease).max(1.0 - tab_ease)).clamp(0.0, 1.0);
+                        let gleam_alpha = (motion_intensity * open_ease * 190.0)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        if gleam_alpha > 0 {
+                            let edge_rect = egui::Rect::from_min_max(
+                                panel_rect.min,
+                                egui::pos2(panel_rect.left() + 2.0, panel_rect.bottom()),
+                            );
+                            ui.painter().rect_filled(
+                                edge_rect,
+                                CornerRadius::ZERO,
+                                with_alpha(pal.accent_primary, gleam_alpha),
+                            );
+                        }
+                    });
+            } else {
+                let resp = egui::SidePanel::right("workspace_right_drawer")
+                    .resizable(true)
+                    .default_width(target_w)
+                    .min_width(300.0)
+                    .max_width(480.0)
+                    .frame(
+                        Frame::new()
+                            .fill(pal.bg_secondary)
+                            .stroke(Stroke::new(1.0, pal.border_subtle))
+                            .inner_margin(Margin::same(12)),
+                    )
+                    .show(ctx, |ui| match drawer_to_render {
+                        ActiveDrawer::Broadcast => {
+                            render_broadcast_drawer(ui, state, registry, pal, action_tx)
+                        }
+                        ActiveDrawer::Chat => render_chat_drawer(ui, state, pal, action_tx),
+                        ActiveDrawer::None => {}
+                    });
+                let actual_w = resp.response.rect.width();
+                if actual_w >= 300.0 {
+                    state.anim.record_width(drawer_to_render, actual_w);
+                }
             }
         }
     }
 
     egui::CentralPanel::default()
-        .frame(Frame::new().fill(pal.bg_primary).inner_margin(Margin::same(12)))
+        .frame(
+            Frame::new()
+                .fill(pal.bg_primary)
+                .inner_margin(Margin::same(if is_portrait { 10 } else { 12 })),
+        )
         .show(ctx, |ui| {
             if stage_ease < 0.999 {
                 let stage_rect = ui.available_rect_before_wrap();
@@ -189,40 +363,314 @@ pub fn render_workspace(
                 let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(shifted));
                 child_ui.set_clip_rect(stage_rect.intersect(ui.clip_rect()));
                 child_ui.multiply_opacity(stage_ease);
-                render_stream_grid(&mut child_ui, state, registry, pal, action_tx, brand_logo);
+                render_stream_grid(
+                    &mut child_ui,
+                    state,
+                    registry,
+                    pal,
+                    action_tx,
+                    brand_logo,
+                    is_portrait,
+                );
             } else {
-                render_stream_grid(ui, state, registry, pal, action_tx, brand_logo);
+                render_stream_grid(
+                    ui,
+                    state,
+                    registry,
+                    pal,
+                    action_tx,
+                    brand_logo,
+                    is_portrait,
+                );
             }
         });
 }
 
-/// Ultra-clean simplified top bar: `Transmitir Tela` (opens lateral popup) + quick status + Chat + Invite + Leave.
+/// Ultra-clean simplified top bar: adapts automatically between single-row desktop bar
+/// and 2-row mobile/vertical-monitor bar with dedicated Config/Chat bottom-sheet tabs.
 fn render_simplified_top_bar(
     ui: &mut egui::Ui,
     state: &mut DisCrabUiState,
     registry: &Arc<GpuVideoRegistry>,
     pal: &ResolvedPalette,
     action_tx: &Sender<UiAction>,
+    is_portrait: bool,
 ) {
+    let avail_w = ui.available_width();
+    let compact = is_portrait || avail_w < 860.0;
+    let drawer_open = state.active_drawer == ActiveDrawer::Broadcast;
+    let chat_active = state.active_drawer == ActiveDrawer::Chat;
+    let any_broadcasting =
+        state.screen_broadcast_active || !state.active_camera_streams.is_empty();
+
+    let main_label = if any_broadcasting {
+        "Transmitindo"
+    } else if compact {
+        "Transmitir"
+    } else {
+        "Transmitir Tela"
+    };
+    let main_fill = if any_broadcasting {
+        pal.success
+    } else if drawer_open {
+        with_alpha(pal.accent_primary, 220)
+    } else {
+        pal.accent_primary
+    };
+
+    if compact {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+
+            // Row 1: Primary Transmit button + Stop + Audio meter + Overlay / Convite / Sair
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                if centered_action_button(
+                    ui,
+                    Some(VectorIcon::Monitor),
+                    main_label,
+                    main_fill,
+                    main_fill,
+                    Color32::WHITE,
+                    Vec2::new(if any_broadcasting { 122.0 } else { 114.0 }, 30.0),
+                    true,
+                )
+                .on_hover_text("Abrir painel com Tela, Janela, Camera/HDMI, Qualidade, FPS e Audio")
+                .clicked()
+                {
+                    if drawer_open {
+                        state.set_active_drawer(ActiveDrawer::None);
+                    } else {
+                        state.set_active_drawer(ActiveDrawer::Broadcast);
+                        let _ = action_tx.send(UiAction::RefreshDevices);
+                    }
+                }
+
+                if state.screen_broadcast_active {
+                    if centered_action_button(
+                        ui,
+                        Some(VectorIcon::Stop),
+                        "Parar",
+                        with_alpha(pal.danger, 36),
+                        pal.danger,
+                        pal.danger,
+                        Vec2::new(68.0, 30.0),
+                        true,
+                    )
+                    .on_hover_text("Encerrar transmissao de tela/janela")
+                    .clicked()
+                    {
+                        state.screen_broadcast_active = false;
+                        let _ = action_tx.send(UiAction::StopScreenBroadcast);
+                    }
+                }
+
+                if avail_w >= 470.0 || !state.screen_broadcast_active {
+                    let (viz_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(46.0, 20.0), egui::Sense::hover());
+                    paint_audio_visualizer(
+                        ui.painter(),
+                        viz_rect,
+                        &registry.get_local_audio_bars(),
+                        pal.accent_primary,
+                        pal.success,
+                    );
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    if centered_action_button(
+                        ui,
+                        None,
+                        "Sair",
+                        with_alpha(pal.danger, 22),
+                        with_alpha(pal.danger, 150),
+                        pal.danger,
+                        Vec2::new(54.0, 30.0),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        let _ = action_tx.send(UiAction::LeaveRoom);
+                    }
+
+                    if avail_w >= 540.0 {
+                        if centered_action_button(
+                            ui,
+                            Some(VectorIcon::Link),
+                            "Convite",
+                            with_alpha(pal.accent_primary, 24),
+                            pal.accent_primary,
+                            pal.accent_primary,
+                            Vec2::new(88.0, 30.0),
+                            true,
+                        )
+                        .on_hover_text("Copiar convite da sala")
+                        .clicked()
+                        {
+                            copy_room_invite(state);
+                        }
+                    } else if icon_button(
+                        ui,
+                        VectorIcon::Link,
+                        "Copiar convite da sala",
+                        pal.accent_primary,
+                        false,
+                        Vec2::new(30.0, 30.0),
+                    )
+                    .clicked()
+                    {
+                        copy_room_invite(state);
+                    }
+
+                    let overlay_tip = format!(
+                        "Abrir/Fechar Modo Overlay por cima da tela ({})",
+                        state.overlay_hotkey.label()
+                    );
+                    if avail_w >= 640.0 {
+                        if centered_action_button(
+                            ui,
+                            Some(VectorIcon::Overlay),
+                            "Overlay",
+                            if state.overlay_open {
+                                with_alpha(pal.accent_secondary, 36)
+                            } else {
+                                pal.bg_tertiary
+                            },
+                            if state.overlay_open {
+                                pal.accent_secondary
+                            } else {
+                                pal.border_subtle
+                            },
+                            if state.overlay_open {
+                                pal.accent_secondary
+                            } else {
+                                pal.text_primary
+                            },
+                            Vec2::new(86.0, 30.0),
+                            true,
+                        )
+                        .on_hover_text(overlay_tip)
+                        .clicked()
+                        {
+                            let _ = action_tx.send(UiAction::ToggleOverlayManual);
+                        }
+                    } else if icon_button(
+                        ui,
+                        VectorIcon::Overlay,
+                        &overlay_tip,
+                        if state.overlay_open {
+                            pal.accent_secondary
+                        } else {
+                            pal.text_primary
+                        },
+                        state.overlay_open,
+                        Vec2::new(30.0, 30.0),
+                    )
+                    .clicked()
+                    {
+                        let _ = action_tx.send(UiAction::ToggleOverlayManual);
+                    }
+                });
+            });
+
+            // Row 2: Mobile-style 50/50 bottom-sheet switcher (Config & Fontes | Chat)
+            let drawer_open = state.active_drawer == ActiveDrawer::Broadcast;
+            let chat_active = state.active_drawer == ActiveDrawer::Chat;
+            let half_w = ((ui.available_width() - 6.0) * 0.5).max(120.0);
+            let config_label = if avail_w >= 500.0 {
+                format!(
+                    "Config • {} {}",
+                    state.selected_resolution.label(),
+                    state.selected_fps.label()
+                )
+            } else {
+                format!("Config ({})", state.selected_resolution.label())
+            };
+            let chat_label = if state.unread_chat_count > 0 {
+                format!("Chat ({})", state.unread_chat_count)
+            } else {
+                "Chat".to_string()
+            };
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                if centered_action_button(
+                    ui,
+                    Some(VectorIcon::Sliders),
+                    &config_label,
+                    if drawer_open {
+                        with_alpha(pal.accent_primary, 36)
+                    } else {
+                        pal.bg_tertiary
+                    },
+                    if drawer_open {
+                        pal.accent_primary
+                    } else {
+                        pal.border_subtle
+                    },
+                    if drawer_open {
+                        pal.accent_primary
+                    } else {
+                        pal.text_primary
+                    },
+                    Vec2::new(half_w, 28.0),
+                    true,
+                )
+                .on_hover_text("Mostrar ou ocultar painel inferior de Transmissao e Configuracoes")
+                .clicked()
+                {
+                    if drawer_open {
+                        state.set_active_drawer(ActiveDrawer::None);
+                    } else {
+                        state.set_active_drawer(ActiveDrawer::Broadcast);
+                        let _ = action_tx.send(UiAction::RefreshDevices);
+                    }
+                }
+
+                if centered_action_button(
+                    ui,
+                    Some(VectorIcon::Chat),
+                    &chat_label,
+                    if chat_active {
+                        with_alpha(pal.accent_primary, 36)
+                    } else {
+                        pal.bg_tertiary
+                    },
+                    if chat_active {
+                        pal.accent_primary
+                    } else {
+                        pal.border_subtle
+                    },
+                    if chat_active {
+                        pal.accent_primary
+                    } else {
+                        pal.text_primary
+                    },
+                    Vec2::new(half_w, 28.0),
+                    true,
+                )
+                .on_hover_text("Mostrar ou ocultar Chat P2P inferior")
+                .clicked()
+                {
+                    if chat_active {
+                        state.set_active_drawer(ActiveDrawer::None);
+                    } else {
+                        state.set_active_drawer(ActiveDrawer::Chat);
+                    }
+                }
+            });
+        });
+        return;
+    }
+
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
 
-        let drawer_open = state.active_drawer == ActiveDrawer::Broadcast;
-        let any_broadcasting =
-            state.screen_broadcast_active || !state.active_camera_streams.is_empty();
-
-        let main_label = if any_broadcasting {
-            "Transmitindo"
-        } else {
-            "Transmitir Tela"
-        };
-        let main_fill = if any_broadcasting {
-            pal.success
-        } else if drawer_open {
-            with_alpha(pal.accent_primary, 220)
-        } else {
-            pal.accent_primary
-        };
+        // (drawer_open, any_broadcasting, main_label, main_fill computed above)
 
         if centered_action_button(
             ui,
@@ -1640,9 +2088,12 @@ fn render_stream_grid(
     pal: &ResolvedPalette,
     action_tx: &Sender<UiAction>,
     brand_logo: Option<&egui::TextureHandle>,
+    is_portrait: bool,
 ) {
     if state.streams.is_empty() {
         let avail = ui.available_size();
+        let stack_buttons = is_portrait && avail.x < 460.0;
+        let card_max_w = (avail.x - 16.0).clamp(280.0, 440.0);
         ui.allocate_ui_with_layout(
             avail,
             egui::Layout::centered_and_justified(egui::Direction::TopDown),
@@ -1651,32 +2102,41 @@ fn render_stream_grid(
                     .fill(pal.bg_secondary)
                     .stroke(Stroke::new(1.0, pal.border_subtle))
                     .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::symmetric(34, 28))
+                    .inner_margin(if is_portrait {
+                        Margin::symmetric(22, 22)
+                    } else {
+                        Margin::symmetric(34, 28)
+                    })
                     .show(ui, |ui| {
-                        ui.set_max_width(440.0);
+                        ui.set_max_width(card_max_w);
                         ui.vertical_centered(|ui| {
                             if let Some(tex) = brand_logo {
-                                ui.add(egui::Image::new((tex.id(), Vec2::splat(64.0))));
+                                ui.add(egui::Image::new((
+                                    tex.id(),
+                                    Vec2::splat(if is_portrait { 54.0 } else { 64.0 }),
+                                )));
                                 ui.add_space(10.0);
                             }
                             ui.label(
                                 RichText::new("Sala Pronta para Transmitir")
                                     .strong()
-                                    .size(20.0)
+                                    .size(if is_portrait { 18.0 } else { 20.0 })
                                     .color(pal.text_primary),
                             );
                             ui.add_space(6.0);
                             ui.label(
-                                RichText::new(
-                                    "Escolha uma tela, janela de jogo ou placa de captura HDMI\nno painel lateral ou envie o convite para seus amigos.",
-                                )
+                                RichText::new(if is_portrait {
+                                    "Escolha uma tela, janela de jogo ou placa de captura HDMI\nno painel inferior ou envie o convite para seus amigos."
+                                } else {
+                                    "Escolha uma tela, janela de jogo ou placa de captura HDMI\nno painel lateral ou envie o convite para seus amigos."
+                                })
                                 .size(12.5)
                                 .color(pal.text_muted),
                             );
-                            ui.add_space(18.0);
+                            ui.add_space(16.0);
 
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 10.0;
+                            if stack_buttons {
+                                let btn_w = (card_max_w - 48.0).max(200.0);
                                 if centered_action_button(
                                     ui,
                                     Some(VectorIcon::Monitor),
@@ -1684,7 +2144,7 @@ fn render_stream_grid(
                                     pal.accent_primary,
                                     pal.accent_primary,
                                     Color32::WHITE,
-                                    Vec2::new(220.0, 36.0),
+                                    Vec2::new(btn_w, 36.0),
                                     true,
                                 )
                                 .clicked()
@@ -1692,7 +2152,7 @@ fn render_stream_grid(
                                     state.set_active_drawer(ActiveDrawer::Broadcast);
                                     let _ = action_tx.send(UiAction::RefreshDevices);
                                 }
-
+                                ui.add_space(8.0);
                                 if centered_action_button(
                                     ui,
                                     Some(VectorIcon::Link),
@@ -1700,14 +2160,48 @@ fn render_stream_grid(
                                     pal.bg_tertiary,
                                     pal.border_subtle,
                                     pal.text_primary,
-                                    Vec2::new(136.0, 36.0),
+                                    Vec2::new(btn_w, 34.0),
                                     true,
                                 )
                                 .clicked()
                                 {
                                     copy_room_invite(state);
                                 }
-                            });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    if centered_action_button(
+                                        ui,
+                                        Some(VectorIcon::Monitor),
+                                        "Abrir Painel de Transmissao",
+                                        pal.accent_primary,
+                                        pal.accent_primary,
+                                        Color32::WHITE,
+                                        Vec2::new(220.0, 36.0),
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        state.set_active_drawer(ActiveDrawer::Broadcast);
+                                        let _ = action_tx.send(UiAction::RefreshDevices);
+                                    }
+
+                                    if centered_action_button(
+                                        ui,
+                                        Some(VectorIcon::Link),
+                                        "Copiar Convite",
+                                        pal.bg_tertiary,
+                                        pal.border_subtle,
+                                        pal.text_primary,
+                                        Vec2::new(136.0, 36.0),
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        copy_room_invite(state);
+                                    }
+                                });
+                            }
                         });
                     });
             },
@@ -1726,15 +2220,24 @@ fn render_stream_grid(
     };
 
     let count = indices.len();
-    let cols = if count <= 1 { 1 } else { 2 };
+    // On vertical/portrait monitors, stack streams 1-per-row (mobile feed style) instead of cramped side-by-side
+    let cols = if is_portrait || count <= 1 { 1 } else { 2 };
     let rows = (count + cols - 1) / cols;
     let avail = ui.available_size();
-    let spacing = 12.0;
+    let spacing = if is_portrait { 10.0 } else { 12.0 };
     let tile_w = ((avail.x - spacing * (cols as f32 - 1.0)) / cols as f32).max(260.0);
     let max_tile_h = ((avail.y - spacing * (rows as f32 - 1.0)) / rows as f32).max(220.0);
     // Keep cards close to 16:9 proportions so multi-stream tiles never look like tall skinny strips
     let ideal_16_9_h = tile_w * (9.0 / 16.0) + 86.0;
-    let tile_h = if count == 1 {
+    let tile_h = if is_portrait {
+        if count == 1 {
+            // In portrait mode, hug the 16:9 video cleanly without giant vertical black bars
+            ideal_16_9_h.clamp(220.0, max_tile_h.max(220.0))
+        } else {
+            // Stacked vertical feed: crisp 16:9 cards one below another, scrollable when 3+ streams
+            ideal_16_9_h.clamp(220.0, (avail.y * 0.72).max(260.0))
+        }
+    } else if count == 1 {
         max_tile_h
     } else {
         max_tile_h.min(ideal_16_9_h.max(260.0))
@@ -1761,11 +2264,16 @@ fn render_stream_grid(
                         let is_focused = state.focused_stream_id.as_ref()
                             == Some(&state.streams[idx].stream_id);
                         let stream = &mut state.streams[idx];
+                        let card_h = if is_portrait && stream.show_color_panel {
+                            tile_h + 96.0
+                        } else {
+                            tile_h
+                        };
 
                         let outcome = render_stream_card(
                             ui,
                             stream,
-                            Vec2::new(tile_w, tile_h),
+                            Vec2::new(tile_w, card_h),
                             is_focused,
                             is_popped,
                             local_preview_suppressed,
@@ -2076,6 +2584,7 @@ fn render_stream_card(
                 // Footer controls
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.spacing_mut().slider_width = if inner_sz.x < 450.0 { 74.0 } else { 110.0 };
                     if !stream.is_local {
                         if icon_button(
                             ui,
@@ -2278,7 +2787,7 @@ fn render_chat_drawer(
     } else {
         48.0
     };
-    let list_h = (ui.available_height() - composer_reserved_h).max(120.0);
+    let list_h = (ui.available_height() - composer_reserved_h).max(64.0);
 
     // Messages area with exact height so composer always stays docked at the bottom
     ui.allocate_ui_with_layout(
@@ -2525,5 +3034,54 @@ fn guess_mime(file_name: &str) -> &'static str {
         "application/zip"
     } else {
         "application/octet-stream"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_portrait_layout;
+    use egui::{pos2, Rect};
+
+    #[test]
+    fn vertical_monitors_and_narrow_windows_use_portrait_layout() {
+        // 1080x1920 vertical monitor
+        assert!(is_portrait_layout(Rect::from_min_max(
+            pos2(0.0, 0.0),
+            pos2(1080.0, 1920.0)
+        )));
+        // 1440x2560 vertical monitor
+        assert!(is_portrait_layout(Rect::from_min_max(
+            pos2(0.0, 0.0),
+            pos2(1440.0, 2560.0)
+        )));
+        // Narrow snapped window
+        assert!(is_portrait_layout(Rect::from_min_max(
+            pos2(0.0, 0.0),
+            pos2(540.0, 860.0)
+        )));
+        // Compact narrow square-ish window (< 820px wide)
+        assert!(is_portrait_layout(Rect::from_min_max(
+            pos2(0.0, 0.0),
+            pos2(760.0, 740.0)
+        )));
+    }
+
+    #[test]
+    fn landscape_monitors_keep_desktop_side_by_side_layout() {
+        // Default desktop workspace size
+        assert!(!is_portrait_layout(Rect::from_min_max(
+            pos2(0.0, 0.0),
+            pos2(1260.0, 780.0)
+        )));
+        // 1920x1080 horizontal monitor
+        assert!(!is_portrait_layout(Rect::from_min_max(
+            pos2(0.0, 0.0),
+            pos2(1920.0, 1080.0)
+        )));
+        // 2560x1440 horizontal monitor
+        assert!(!is_portrait_layout(Rect::from_min_max(
+            pos2(0.0, 0.0),
+            pos2(2560.0, 1440.0)
+        )));
     }
 }

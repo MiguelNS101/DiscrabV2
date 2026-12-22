@@ -86,14 +86,26 @@ impl DisCrabApp {
                 (vp.outer_rect, vp.monitor_size)
             });
             let target_size = if self.state.in_room {
-                Vec2::from(WORKSPACE_WINDOW_SIZE)
+                if let Some(mon) = monitor_size {
+                    if mon.y > mon.x * 1.05 {
+                        // Vertical/portrait monitor: open directly in a comfortable portrait layout
+                        Vec2::new(
+                            (mon.x * 0.88).clamp(520.0, 920.0),
+                            (mon.y * 0.86).clamp(840.0, 1480.0),
+                        )
+                    } else {
+                        Vec2::from(WORKSPACE_WINDOW_SIZE)
+                    }
+                } else {
+                    Vec2::from(WORKSPACE_WINDOW_SIZE)
+                }
             } else {
                 Vec2::from(LOBBY_WINDOW_SIZE)
             };
 
             if self.state.in_room {
                 ctx.send_viewport_cmd(ViewportCommand::Resizable(true));
-                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(860.0, 560.0)));
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(440.0, 560.0)));
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(target_size));
             } else {
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(false));

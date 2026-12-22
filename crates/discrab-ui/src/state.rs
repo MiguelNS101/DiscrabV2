@@ -225,7 +225,7 @@ pub struct UiAnimations {
     // Lobby segmented tab transition (Sala Fixa <-> Ticket)
     pub lobby_tab_t: f32,
 
-    // Right Drawer (Transmitir & Opcoes / Chat P2P) slide, width morph & crossfade
+    // Workspace Drawer (Side Panel in landscape / Bottom Sheet in portrait): slide, morph & crossfade
     pub displayed_drawer: ActiveDrawer,
     pub drawer_open_t: f32,
     pub drawer_delay: f32,
@@ -234,6 +234,9 @@ pub struct UiAnimations {
     pub broadcast_width: f32,
     pub chat_width: f32,
     pub drawer_current_width: f32,
+    pub broadcast_height: f32,
+    pub chat_height: f32,
+    pub drawer_current_height: f32,
 
     // Broadcast source sub-tab transition (Tela / Janela / HDMI)
     pub source_tab_t: f32,
@@ -256,6 +259,9 @@ impl UiAnimations {
             broadcast_width: 372.0,
             chat_width: 336.0,
             drawer_current_width: 336.0,
+            broadcast_height: 360.0,
+            chat_height: 300.0,
+            drawer_current_height: 300.0,
             source_tab_t: 1.0,
             last_tick: Instant::now(),
         }
@@ -279,6 +285,25 @@ impl UiAnimations {
         self.drawer_current_width = clamped;
     }
 
+    pub fn target_height_for(&self, drawer: ActiveDrawer) -> f32 {
+        match drawer {
+            ActiveDrawer::Broadcast => self.broadcast_height,
+            ActiveDrawer::Chat => self.chat_height,
+            ActiveDrawer::None => self.drawer_current_height,
+        }
+    }
+
+    pub fn record_height(&mut self, drawer: ActiveDrawer, height: f32, max_allowed: f32) {
+        let max_h = max_allowed.max(220.0);
+        let clamped = height.clamp(220.0, max_h);
+        match drawer {
+            ActiveDrawer::Broadcast => self.broadcast_height = clamped,
+            ActiveDrawer::Chat => self.chat_height = clamped,
+            ActiveDrawer::None => {}
+        }
+        self.drawer_current_height = clamped;
+    }
+
     pub fn trigger_enter_room(&mut self, active_drawer: ActiveDrawer) {
         self.view_t = 0.0;
         self.view_duration = 0.34;
@@ -293,6 +318,7 @@ impl UiAnimations {
         };
         self.drawer_tab_t = 1.0;
         self.drawer_current_width = self.target_width_for(active_drawer);
+        self.drawer_current_height = self.target_height_for(active_drawer);
         self.last_tick = Instant::now();
     }
 
@@ -354,6 +380,15 @@ impl UiAnimations {
                 let factor = 1.0 - (-20.0 * dt).exp();
                 self.drawer_current_width += diff * factor;
             }
+
+            let target_h = self.target_height_for(active_drawer);
+            let diff_h = target_h - self.drawer_current_height;
+            if diff_h.abs() <= 0.5 {
+                self.drawer_current_height = target_h;
+            } else {
+                let factor = 1.0 - (-20.0 * dt).exp();
+                self.drawer_current_height += diff_h * factor;
+            }
         } else {
             self.drawer_delay = 0.0;
             if self.drawer_open_t > 0.0 {
@@ -371,11 +406,13 @@ impl UiAnimations {
     /// Returns `true` if any UI transition is currently in flight (including one started during this frame).
     pub fn is_animating(&self, active_drawer: ActiveDrawer) -> bool {
         let target_w = self.target_width_for(active_drawer);
+        let target_h = self.target_height_for(active_drawer);
         let drawer_opening = active_drawer != ActiveDrawer::None
             && (self.drawer_open_t < 0.999 || self.drawer_delay > 0.0);
         let drawer_closing = active_drawer == ActiveDrawer::None && self.drawer_open_t > 0.001;
         let drawer_morphing = active_drawer != ActiveDrawer::None
-            && (self.drawer_current_width - target_w).abs() > 0.5;
+            && ((self.drawer_current_width - target_w).abs() > 0.5
+                || (self.drawer_current_height - target_h).abs() > 0.5);
 
         self.view_t < 0.999
             || self.lobby_tab_t < 0.999
@@ -620,6 +657,7 @@ impl DisCrabUiState {
                 self.anim.drawer_tab_t = 1.0;
                 if self.anim.drawer_open_t <= 0.001 {
                     self.anim.drawer_current_width = self.anim.target_width_for(target);
+                    self.anim.drawer_current_height = self.anim.target_height_for(target);
                 }
             }
             (_, ActiveDrawer::None) => {

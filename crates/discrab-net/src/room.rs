@@ -1351,7 +1351,7 @@ async fn handle_discrab_connection(
     };
 
     let (control_tx, mut control_rx) = mpsc::unbounded_channel::<ControlMessage>();
-    let (video_tx, mut video_rx) = mpsc::channel::<QueuedVideoFrame>(12);
+    let (video_tx, mut video_rx) = mpsc::channel::<QueuedVideoFrame>(24);
     let path = if conn.rtt() < Duration::from_millis(50) {
         PeerPathKind::DirectUdp
     } else {

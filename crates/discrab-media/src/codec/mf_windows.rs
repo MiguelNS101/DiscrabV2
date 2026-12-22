@@ -12,19 +12,39 @@ use crate::codec::{CodecBackendKind, VideoDecoder, VideoEncoder, VideoEncoderCon
 use crate::types::{EncodedVideoFrame, RawVideoFrame};
 use anyhow::{anyhow, Result};
 use tracing::info;
+use std::sync::OnceLock;
 use windows::Win32::Media::MediaFoundation::{
-    MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFT_CATEGORY_VIDEO_DECODER,
+    MFStartup, MFTEnumEx, MFVideoFormat_H264, MFT_CATEGORY_VIDEO_DECODER,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
     MFT_REGISTER_TYPE_INFO, MF_API_VERSION, MFSTARTUP_NOSOCKET, MFMediaType_Video,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
+static MF_ENCODER_MFT_COUNT: OnceLock<usize> = OnceLock::new();
+static MF_DECODER_MFT_COUNT: OnceLock<usize> = OnceLock::new();
+static MF_PLATFORM_INIT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+
 /// Probes the Windows Media Foundation registry for hardware H.264 encoder/decoder MFTs.
+/// Pins `MFStartup` once and caches the result so concurrent camera streams are never disrupted
+/// by repeated Media Foundation shutdowns when starting multiple video encoders/decoders.
 pub fn probe_hardware_h264_mft(is_encoder: bool) -> Result<usize> {
+    let cache = if is_encoder {
+        &MF_ENCODER_MFT_COUNT
+    } else {
+        &MF_DECODER_MFT_COUNT
+    };
+    if let Some(&cached) = cache.get() {
+        return Ok(cached);
+    }
+
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        MFStartup(MF_API_VERSION, MFSTARTUP_NOSOCKET)
-            .map_err(|e| anyhow!("MFStartup failed: {e}"))?;
+        let mf_init = MF_PLATFORM_INIT.get_or_init(|| {
+            MFStartup(MF_API_VERSION, MFSTARTUP_NOSOCKET).map_err(|e| format!("MFStartup failed: {e}"))
+        });
+        if let Err(err) = mf_init {
+            return Err(anyhow!("{err}"));
+        }
 
         let h264_type = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
@@ -57,10 +77,11 @@ pub fn probe_hardware_h264_mft(is_encoder: bool) -> Result<usize> {
         if !activates.is_null() {
             CoTaskMemFree(Some(activates as *const _));
         }
-        let _ = MFShutdown();
 
         res.map_err(|e| anyhow!("MFTEnumEx failed: {e}"))?;
-        Ok(count as usize)
+        let detected = count as usize;
+        let _ = cache.set(detected);
+        Ok(detected)
     }
 }
 
