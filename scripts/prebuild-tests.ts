@@ -203,15 +203,21 @@ function runDisCrabV2RustWorkspaceTests(): void {
       v2Discovery.includes('run_wan_publisher_and_poller') &&
       v2Discovery.includes('run_wan_live_stream') &&
       v2Discovery.includes('verify_auth_mac') &&
+      v2Discovery.includes('https://ntfy.envs.net') &&
+      v2Discovery.includes('RENDEZVOUS_SINCE_WINDOW') &&
+      v2Discovery.includes('pub fn filter_wan_direct_addrs(') &&
       v2Protocol.includes('pub struct UniMediaHeader') &&
       v2Protocol.includes('PeerList(Vec<KnownPeerWire>)') &&
       irohRoomRs.includes('wait_for_node_addr') &&
       irohRoomRs.includes('spawn_room_discovery_tasks') &&
       irohRoomRs.includes('replaced-by-canonical') &&
+      irohRoomRs.includes('struct ConnectingGuard') &&
+      irohRoomRs.includes('in_race_window') &&
+      irohRoomRs.includes('ControlReadError::Decode') &&
       irohRoomRs.includes('spawn_uni_media_send') &&
       irohRoomRs.includes('accept_uni()') &&
       v2Workspace.includes('format_shareable_invite_from_ticket'),
-    'Descoberta P2P WAN/LAN para Salas Fixas, tickets com relay, tie-breaker simultâneo, troca PeerList e keyframes confiáveis validados'
+    'Descoberta P2P WAN/LAN dupla (ntfy.envs.net + ntfy.sh), janela relativa, ConnectingGuard, proteção de conexão ativa e troca PeerList validados'
   );
 
   // Guardas de qualidade de imagem (sem double-gamma sRGB), FPS alto (H.264/QUIC/decoder) e áudio sem travadas

@@ -1,7 +1,7 @@
 //! `iroh` + `iroh-gossip` P2P room networking engine for DisCrab V2.
 
 use crate::discovery::{
-    build_signed_beacon, filter_useful_direct_addrs, parse_node_addr, spawn_room_discovery_tasks,
+    build_signed_beacon, filter_wan_direct_addrs, parse_node_addr, spawn_room_discovery_tasks,
     verify_beacon_to_node_addr,
 };
 use crate::protocol::{
@@ -146,6 +146,7 @@ struct QueuedVideoFrame {
 struct ConnectedPeer {
     conn_id: u64,
     is_canonical: bool,
+    connected_at: Instant,
     peer_id: String,
     nickname: String,
     conn: Connection,
@@ -706,8 +707,9 @@ async fn start_room_session(
             let mut addrs: Vec<NodeAddr> = Vec::new();
             let mut seen_ids: HashSet<String> = HashSet::new();
             for pa in &t.peer_addrs {
+                let clean_direct = strip_loopback_strs(&pa.direct_addrs);
                 if let Some(addr) =
-                    parse_node_addr(&pa.node_id, pa.relay_url.as_deref(), &pa.direct_addrs)
+                    parse_node_addr(&pa.node_id, pa.relay_url.as_deref(), &clean_direct)
                 {
                     seen_ids.insert(addr.node_id.to_string());
                     addrs.push(addr);
@@ -743,7 +745,7 @@ async fn start_room_session(
     let local_addr = wait_for_node_addr(&endpoint, Duration::from_secs(3)).await;
     let local_node_id = endpoint.node_id().to_string();
     let relay_url = local_addr.relay_url().map(|u| u.to_string());
-    let local_direct_addrs = filter_useful_direct_addrs(local_addr.direct_addresses().copied());
+    let local_direct_addrs = filter_wan_direct_addrs(local_addr.direct_addresses().copied());
 
     let ticket = RoomInviteTicket {
         v: PROTOCOL_VERSION,
@@ -809,6 +811,7 @@ async fn start_room_session(
                             tx_c,
                             dl_c,
                             disc_c,
+                            None,
                         )
                         .await;
                     }
@@ -857,10 +860,11 @@ async fn start_room_session(
                             continue;
                         }
                         let peer_id = addr.node_id.to_string();
-                        let (merged_addr, should_dial, stagger_ms) = {
+                        let (merged_addr, already_connected, should_dial, stagger_ms) = {
                             let mut st = state_conn.write();
-                            let can_dial = !st.peers.contains_key(&peer_id)
-                                && !st.connecting_peers.contains(&peer_id);
+                            let already_connected = st.peers.contains_key(&peer_id);
+                            let can_dial =
+                                !already_connected && !st.connecting_peers.contains(&peer_id);
                             let stagger = if st.local_node_id > peer_id { 350 } else { 0 };
                             let entry = st.known_peers.entry(peer_id.clone()).or_insert_with(|| {
                                 KnownPeerEntry {
@@ -877,10 +881,12 @@ async fn start_room_session(
                                 entry.last_attempt = Some(Instant::now());
                             }
                             let merged = entry.addr.clone();
-                            (merged, can_dial, stagger)
+                            (merged, already_connected, can_dial, stagger)
                         };
 
-                        let _ = ep_conn.add_node_addr(merged_addr.clone());
+                        if !already_connected {
+                            let _ = ep_conn.add_node_addr(merged_addr.clone());
+                        }
                         if joined_gossip_ids.insert(merged_addr.node_id) {
                             let _ = gossip_tx.send(merged_addr.node_id);
                         }
@@ -973,7 +979,7 @@ async fn start_room_session(
                                 .await
                                 .unwrap_or_else(|_| NodeAddr::new(ep_beacon.node_id()));
                             let node_id_str = ep_beacon.node_id().to_string();
-                            let direct_addrs = filter_useful_direct_addrs(addr.direct_addresses().copied());
+                            let direct_addrs = filter_wan_direct_addrs(addr.direct_addresses().copied());
                             let beacon = build_signed_beacon(
                                 &node_id_str,
                                 &nick_beacon,
@@ -1153,11 +1159,53 @@ fn merge_node_addr(existing: &NodeAddr, incoming: &NodeAddr) -> NodeAddr {
     merged
 }
 
+fn strip_loopback_strs(addrs: &[String]) -> Vec<String> {
+    addrs
+        .iter()
+        .filter(|s| {
+            s.trim()
+                .parse::<SocketAddr>()
+                .map(|sa| !sa.ip().is_loopback())
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect()
+}
+
 fn node_addr_to_wire(addr: &NodeAddr) -> KnownPeerWire {
     KnownPeerWire {
         node_id: addr.node_id.to_string(),
         relay_url: addr.relay_url().map(|u| u.to_string()),
-        direct_addrs: filter_useful_direct_addrs(addr.direct_addresses().copied()),
+        direct_addrs: filter_wan_direct_addrs(addr.direct_addresses().copied()),
+    }
+}
+
+/// RAII guard that keeps `peer_id` in `connecting_peers` across the entire QUIC dial AND
+/// application-level `RoomAuth` handshake, preventing duplicate concurrent dials.
+struct ConnectingGuard {
+    peer_id: String,
+    state_lock: Arc<RwLock<ActiveRoomState>>,
+    active: bool,
+}
+
+impl ConnectingGuard {
+    fn disarm_locked(&mut self, st: &mut ActiveRoomState) {
+        if self.active {
+            st.connecting_peers.remove(&self.peer_id);
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for ConnectingGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.state_lock
+                .write()
+                .connecting_peers
+                .remove(&self.peer_id);
+            self.active = false;
+        }
     }
 }
 
@@ -1180,11 +1228,18 @@ fn spawn_outbound_peer_connect(
         st.connecting_peers.insert(peer_id.clone());
     }
 
+    let guard = ConnectingGuard {
+        peer_id: peer_id.clone(),
+        state_lock: state_lock.clone(),
+        active: true,
+    };
+
     tokio::spawn(async move {
+        let mut guard = guard;
         if stagger_ms > 0 {
             tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
             if state_lock.read().peers.contains_key(&peer_id) {
-                state_lock.write().connecting_peers.remove(&peer_id);
+                drop(guard);
                 return;
             }
         }
@@ -1196,8 +1251,6 @@ fn spawn_outbound_peer_connect(
         )
         .await;
 
-        state_lock.write().connecting_peers.remove(&peer_id);
-
         match connect_res {
             Ok(Ok(conn)) => {
                 handle_discrab_connection(
@@ -1208,18 +1261,27 @@ fn spawn_outbound_peer_connect(
                     event_tx,
                     downloads_dir,
                     discovered_tx,
+                    Some(guard),
                 )
                 .await;
             }
             Ok(Err(err)) => {
-                if let Some(entry) = state_lock.write().known_peers.get_mut(&peer_id) {
-                    entry.fail_count = entry.fail_count.saturating_add(1);
+                {
+                    let mut st = state_lock.write();
+                    guard.disarm_locked(&mut st);
+                    if let Some(entry) = st.known_peers.get_mut(&peer_id) {
+                        entry.fail_count = entry.fail_count.saturating_add(1);
+                    }
                 }
                 debug!("Failed outbound QUIC connect to {peer_id}: {err:#}");
             }
             Err(_) => {
-                if let Some(entry) = state_lock.write().known_peers.get_mut(&peer_id) {
-                    entry.fail_count = entry.fail_count.saturating_add(1);
+                {
+                    let mut st = state_lock.write();
+                    guard.disarm_locked(&mut st);
+                    if let Some(entry) = st.known_peers.get_mut(&peer_id) {
+                        entry.fail_count = entry.fail_count.saturating_add(1);
+                    }
                 }
                 debug!("Timed out outbound QUIC connect to {peer_id}");
             }
@@ -1256,6 +1318,7 @@ fn spawn_uni_media_send(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_discrab_connection(
     endpoint: Endpoint,
     conn: Connection,
@@ -1264,6 +1327,7 @@ async fn handle_discrab_connection(
     event_tx: mpsc::UnboundedSender<NetEvent>,
     downloads_dir: PathBuf,
     discovered_tx: mpsc::UnboundedSender<NodeAddr>,
+    mut connecting_guard: Option<ConnectingGuard>,
 ) {
     let Ok(remote_node_id) = conn.remote_node_id() else {
         conn.close(1u32.into(), b"missing-node-id");
@@ -1313,10 +1377,16 @@ async fn handle_discrab_connection(
         let mut replaced = false;
 
         if let Some(existing) = st.peers.get(&peer_id) {
-            if is_canonical && !existing.is_canonical {
+            // Only replace an existing non-canonical connection during a true simultaneous-open
+            // race (<4s after connect). Never tear down an already-established healthy session.
+            let in_race_window = existing.connected_at.elapsed() < Duration::from_secs(4);
+            if is_canonical && !existing.is_canonical && in_race_window {
                 old_conn_to_close = Some(existing.conn.clone());
                 replaced = true;
             } else {
+                if let Some(g) = connecting_guard.as_mut() {
+                    g.disarm_locked(&mut st);
+                }
                 conn.close(0u32.into(), b"duplicate-connection");
                 return;
             }
@@ -1349,6 +1419,7 @@ async fn handle_discrab_connection(
             ConnectedPeer {
                 conn_id: my_conn_id,
                 is_canonical,
+                connected_at: Instant::now(),
                 peer_id: peer_id.clone(),
                 nickname: remote_nickname.clone(),
                 conn: conn.clone(),
@@ -1366,6 +1437,9 @@ async fn handle_discrab_connection(
                 active_streams: remote_streams.clone(),
             },
         );
+        if let Some(g) = connecting_guard.as_mut() {
+            g.disarm_locked(&mut st);
+        }
 
         if let Some(old_conn) = old_conn_to_close {
             old_conn.close(0u32.into(), b"replaced-by-canonical");
@@ -1401,6 +1475,7 @@ async fn handle_discrab_connection(
             health_snapshot,
         )
     };
+    drop(connecting_guard);
 
     // Exchange mesh PeerLists so every peer automatically connects to the full room
     if !peer_list_for_new.is_empty() {
@@ -1575,7 +1650,22 @@ async fn handle_discrab_connection(
         }
     });
 
-    while let Ok(msg) = read_control_frame(&mut recv_stream).await {
+    let mut received_goodbye = false;
+    loop {
+        let msg = match read_control_frame_typed(&mut recv_stream).await {
+            Ok(m) => m,
+            Err(ControlReadError::Decode(err)) => {
+                warn!("Skipping undecodable control frame from {peer_id}: {err:#}");
+                continue;
+            }
+            Err(ControlReadError::Transport(err)) => {
+                info!(
+                    "Control stream ended for {peer_id} (reason: {:?}): {err:#}",
+                    conn.close_reason()
+                );
+                break;
+            }
+        };
         match msg {
             ControlMessage::StreamAnnounce(desc) => {
                 let wire_id = desc.wire_stream_id;
@@ -1633,10 +1723,11 @@ async fn handle_discrab_connection(
             }
             ControlMessage::PeerList(peers) => {
                 for wire in peers {
+                    let clean_direct = strip_loopback_strs(&wire.direct_addrs);
                     if let Some(addr) = parse_node_addr(
                         &wire.node_id,
                         wire.relay_url.as_deref(),
-                        &wire.direct_addrs,
+                        &clean_direct,
                     ) {
                         if addr.node_id == remote_node_id {
                             // Update our stored address for this connected peer with their freshest relay/direct info
@@ -1654,7 +1745,10 @@ async fn handle_discrab_connection(
                     }
                 }
             }
-            ControlMessage::Goodbye => break,
+            ControlMessage::Goodbye => {
+                received_goodbye = true;
+                break;
+            }
             _ => {}
         }
     }
@@ -1674,6 +1768,11 @@ async fn handle_discrab_connection(
             .unwrap_or(false);
         if is_active_conn {
             let rem = st.peers.remove(&peer_id);
+            if received_goodbye {
+                st.known_peers.remove(&peer_id);
+            } else if let Some(entry) = st.known_peers.get_mut(&peer_id) {
+                entry.last_attempt = Some(Instant::now());
+            }
             let health = st.snapshot_peer_health();
             (rem, Some(health))
         } else {
@@ -1904,16 +2003,35 @@ async fn write_control_frame(send: &mut SendStream, msg: &ControlMessage) -> Res
     Ok(())
 }
 
-async fn read_control_frame(recv: &mut RecvStream) -> Result<ControlMessage> {
+enum ControlReadError {
+    Transport(anyhow::Error),
+    Decode(anyhow::Error),
+}
+
+async fn read_control_frame_typed(
+    recv: &mut RecvStream,
+) -> std::result::Result<ControlMessage, ControlReadError> {
     let mut len_buf = [0u8; 4];
-    recv.read_exact(&mut len_buf).await?;
+    recv.read_exact(&mut len_buf)
+        .await
+        .map_err(|e| ControlReadError::Transport(e.into()))?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len == 0 || len > MAX_CONTROL_FRAME_BYTES {
-        anyhow::bail!("Invalid control frame length: {len}");
+        return Err(ControlReadError::Transport(anyhow!(
+            "Invalid control frame length: {len}"
+        )));
     }
     let mut body = vec![0u8; len];
-    recv.read_exact(&mut body).await?;
-    ControlMessage::from_payload(&body)
+    recv.read_exact(&mut body)
+        .await
+        .map_err(|e| ControlReadError::Transport(e.into()))?;
+    ControlMessage::from_payload(&body).map_err(ControlReadError::Decode)
+}
+
+async fn read_control_frame(recv: &mut RecvStream) -> Result<ControlMessage> {
+    read_control_frame_typed(recv).await.map_err(|err| match err {
+        ControlReadError::Transport(e) | ControlReadError::Decode(e) => e,
+    })
 }
 
 fn sanitize_filename(name: &str) -> String {
