@@ -30,11 +30,16 @@ use rand::RngCore;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+const CONTROL_LIVENESS_TIMEOUT: Duration = Duration::from_secs(14);
+const HALF_OPEN_REPLACE_IDLE: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone)]
 pub struct IncomingMediaPacket {
@@ -147,6 +152,7 @@ struct ConnectedPeer {
     conn_id: u64,
     is_canonical: bool,
     connected_at: Instant,
+    last_activity_at: Instant,
     peer_id: String,
     nickname: String,
     conn: Connection,
@@ -178,6 +184,8 @@ struct ActiveRoomState {
     next_conn_id: u64,
     local_streams: HashMap<u16, StreamDescriptor>,
     peers: HashMap<String, ConnectedPeer>,
+    connected_peer_count: Arc<AtomicUsize>,
+    ignored_local_ids: Arc<HashSet<String>>,
     known_peers: HashMap<String, KnownPeerEntry>,
     connecting_peers: HashSet<String>,
     fragmenter: DatagramFragmenter,
@@ -187,6 +195,7 @@ struct ActiveRoomState {
 }
 
 impl ActiveRoomState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         local_node_id: String,
         nickname: String,
@@ -194,6 +203,8 @@ impl ActiveRoomState {
         profile: NetworkBandwidthProfile,
         resolution: StreamResolution,
         fps: StreamFps,
+        connected_peer_count: Arc<AtomicUsize>,
+        ignored_local_ids: Arc<HashSet<String>>,
     ) -> Self {
         Self {
             local_node_id,
@@ -202,6 +213,8 @@ impl ActiveRoomState {
             next_conn_id: 1,
             local_streams: HashMap::new(),
             peers: HashMap::new(),
+            connected_peer_count,
+            ignored_local_ids,
             known_peers: HashMap::new(),
             connecting_peers: HashSet::new(),
             fragmenter: DatagramFragmenter::default(),
@@ -274,6 +287,7 @@ async fn run_engine_loop(
     let mut active_endpoint: Option<Endpoint> = None;
     let mut active_room: Option<Arc<RwLock<ActiveRoomState>>> = None;
     let mut active_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut recent_local_node_ids: HashSet<String> = HashSet::new();
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
@@ -300,18 +314,32 @@ async fn run_engine_loop(
                 }
             }
             NetCommand::LeaveRoom => {
-                teardown_room(&mut active_endpoint, &mut active_room, &mut active_tasks).await;
+                teardown_room(
+                    &mut active_endpoint,
+                    &mut active_room,
+                    &mut active_tasks,
+                    &mut recent_local_node_ids,
+                )
+                .await;
                 let _ = event_tx.send(NetEvent::RoomLeft);
             }
             NetCommand::JoinRoom { spec, nickname } => {
-                teardown_room(&mut active_endpoint, &mut active_room, &mut active_tasks).await;
+                teardown_room(
+                    &mut active_endpoint,
+                    &mut active_room,
+                    &mut active_tasks,
+                    &mut recent_local_node_ids,
+                )
+                .await;
 
+                let ignored_local_ids = Arc::new(recent_local_node_ids.clone());
                 match start_room_session(
                     spec,
                     nickname,
                     current_profile,
                     current_res,
                     current_fps,
+                    ignored_local_ids,
                     event_tx.clone(),
                     downloads_dir.clone(),
                 )
@@ -648,25 +676,49 @@ async fn run_engine_loop(
         }
     }
 
-    teardown_room(&mut active_endpoint, &mut active_room, &mut active_tasks).await;
+    teardown_room(
+        &mut active_endpoint,
+        &mut active_room,
+        &mut active_tasks,
+        &mut recent_local_node_ids,
+    )
+    .await;
 }
 
 async fn teardown_room(
     active_endpoint: &mut Option<Endpoint>,
     active_room: &mut Option<Arc<RwLock<ActiveRoomState>>>,
     active_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+    recent_local_node_ids: &mut HashSet<String>,
 ) {
     if let Some(state_lock) = active_room.take() {
-        let peers: Vec<(mpsc::UnboundedSender<ControlMessage>, Connection)> = {
+        let (old_local_id, peers): (String, Vec<(mpsc::UnboundedSender<ControlMessage>, Connection)>) = {
             let st = state_lock.read();
-            st.peers
-                .values()
-                .map(|p| (p.control_tx.clone(), p.conn.clone()))
-                .collect()
+            st.connected_peer_count.store(0, Ordering::Relaxed);
+            (
+                st.local_node_id.clone(),
+                st.peers
+                    .values()
+                    .map(|p| (p.control_tx.clone(), p.conn.clone()))
+                    .collect(),
+            )
         };
-        for (tx, conn) in peers {
-            let _ = tx.send(ControlMessage::Goodbye);
-            conn.close(0u32.into(), b"room-left");
+        if !old_local_id.is_empty() {
+            if recent_local_node_ids.len() >= 16 {
+                recent_local_node_ids.clear();
+            }
+            recent_local_node_ids.insert(old_local_id);
+        }
+        if !peers.is_empty() {
+            for (tx, _) in &peers {
+                let _ = tx.send(ControlMessage::Goodbye);
+            }
+            // Brief flush window so remote peers receive `Goodbye` cleanly and drop our old NodeId
+            // instead of retrying it after we rejoin with a fresh NodeId.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            for (_, conn) in peers {
+                conn.close(0u32.into(), b"room-left");
+            }
         }
     }
     for task in active_tasks.drain(..) {
@@ -677,12 +729,14 @@ async fn teardown_room(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_room_session(
     spec: RoomJoinSpec,
     nickname: String,
     profile: NetworkBandwidthProfile,
     resolution: StreamResolution,
     fps: StreamFps,
+    ignored_local_ids: Arc<HashSet<String>>,
     event_tx: mpsc::UnboundedSender<NetEvent>,
     downloads_dir: PathBuf,
 ) -> Result<(
@@ -740,9 +794,9 @@ async fn start_room_session(
         .await
         .context("failed to spawn iroh-gossip")?;
 
-    // Wait briefly (up to 3s, typically ~200ms) for home relay URL to resolve so our
+    // Wait briefly (up to 5s, typically ~200ms) for home relay URL to resolve so our
     // shareable invite ticket and discovery beacons include direct relay routing immediately.
-    let local_addr = wait_for_node_addr(&endpoint, Duration::from_secs(3)).await;
+    let local_addr = wait_for_node_addr(&endpoint, Duration::from_secs(5)).await;
     let local_node_id = endpoint.node_id().to_string();
     let relay_url = local_addr.relay_url().map(|u| u.to_string());
     let local_direct_addrs = filter_wan_direct_addrs(local_addr.direct_addresses().copied());
@@ -760,6 +814,7 @@ async fn start_room_session(
     };
     let shareable_ticket = encode_invite_ticket(&ticket).map_err(|e| anyhow!(e))?;
 
+    let connected_peer_count = Arc::new(AtomicUsize::new(0));
     let state_lock = Arc::new(RwLock::new(ActiveRoomState::new(
         local_node_id.clone(),
         nickname.clone(),
@@ -767,6 +822,8 @@ async fn start_room_session(
         profile,
         resolution,
         fps,
+        connected_peer_count.clone(),
+        ignored_local_ids.clone(),
     )));
 
     let mut tasks = Vec::new();
@@ -836,6 +893,8 @@ async fn start_room_session(
         nickname.clone(),
         keys.clone(),
         discovered_tx.clone(),
+        connected_peer_count.clone(),
+        ignored_local_ids.clone(),
     );
     tasks.extend(discovery_handles);
 
@@ -862,26 +921,44 @@ async fn start_room_session(
                         let peer_id = addr.node_id.to_string();
                         let (merged_addr, already_connected, should_dial, stagger_ms) = {
                             let mut st = state_conn.write();
+                            if st.ignored_local_ids.contains(&peer_id) {
+                                continue;
+                            }
                             let already_connected = st.peers.contains_key(&peer_id);
                             let can_dial =
                                 !already_connected && !st.connecting_peers.contains(&peer_id);
                             let stagger = if st.local_node_id > peer_id { 350 } else { 0 };
+                            let is_new = !st.known_peers.contains_key(&peer_id);
+                            let now = Instant::now();
                             let entry = st.known_peers.entry(peer_id.clone()).or_insert_with(|| {
                                 KnownPeerEntry {
                                     addr: addr.clone(),
-                                    last_seen: Instant::now(),
+                                    last_seen: now,
                                     last_attempt: None,
                                     fail_count: 0,
                                 }
                             });
+                            let addr_improved =
+                                (entry.addr.relay_url().is_none() && addr.relay_url().is_some())
+                                    || (addr.relay_url().is_some()
+                                        && entry.addr.relay_url() != addr.relay_url())
+                                    || (entry.addr.direct_addresses().next().is_none()
+                                        && addr.direct_addresses().next().is_some());
                             entry.addr = merge_node_addr(&entry.addr, &addr);
-                            entry.last_seen = Instant::now();
-                            entry.fail_count = 0;
-                            if can_dial {
-                                entry.last_attempt = Some(Instant::now());
+                            entry.last_seen = now;
+                            let dial_cooldown_passed = entry
+                                .last_attempt
+                                .map(|t| now.duration_since(t) >= Duration::from_secs(4))
+                                .unwrap_or(true);
+                            let do_dial = can_dial && (is_new || addr_improved || dial_cooldown_passed);
+                            if is_new || addr_improved {
+                                entry.fail_count = 0;
+                            }
+                            if do_dial {
+                                entry.last_attempt = Some(now);
                             }
                             let merged = entry.addr.clone();
-                            (merged, already_connected, can_dial, stagger)
+                            (merged, already_connected, do_dial, stagger)
                         };
 
                         if !already_connected {
@@ -907,8 +984,15 @@ async fn start_room_session(
                         let now = Instant::now();
                         let to_retry: Vec<(NodeAddr, u64)> = {
                             let mut st = state_conn.write();
-                            // Prune stale unreachable peers after 5 minutes
+                            // Keep `last_seen` fresh for all currently connected peers so an
+                            // unexpected drop after >5 minutes never prunes them before reconnect.
                             let active_ids: HashSet<String> = st.peers.keys().cloned().collect();
+                            for pid in &active_ids {
+                                if let Some(entry) = st.known_peers.get_mut(pid) {
+                                    entry.last_seen = now;
+                                }
+                            }
+                            // Prune stale unreachable peers after 5 minutes
                             st.known_peers.retain(|pid, entry| {
                                 active_ids.contains(pid)
                                     || now.duration_since(entry.last_seen) < Duration::from_secs(300)
@@ -1006,6 +1090,7 @@ async fn start_room_session(
             let ep_gossip = endpoint.clone();
             let keys_gossip = keys.clone();
             let disc_gossip = discovered_tx.clone();
+            let ignored_gossip = ignored_local_ids.clone();
             tasks.push(tokio::spawn(async move {
                 let local_id = ep_gossip.node_id().to_string();
                 while let Some(evt_res) = gossip_receiver.next().await {
@@ -1017,7 +1102,9 @@ async fn start_room_session(
                         if let Some(addr) =
                             verify_beacon_to_node_addr(&beacon, &local_id, &keys_gossip)
                         {
-                            let _ = disc_gossip.send(addr);
+                            if !ignored_gossip.contains(&addr.node_id.to_string()) {
+                                let _ = disc_gossip.send(addr);
+                            }
                         }
                     }
                 }
@@ -1028,10 +1115,12 @@ async fn start_room_session(
         }
     }
 
-    // 6. Periodic telemetry & Anti-Ping controller loop (every 2s)
+    // 6. Periodic telemetry, address-change broadcast & Anti-Ping controller loop (every 2s)
     {
+        let ep_stats = endpoint.clone();
         let state_stats = state_lock.clone();
         let tx_stats = event_tx.clone();
+        let mut last_broadcast_relay = relay_url.clone();
         tasks.push(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(2));
             let mut probe_nonce = 1u64;
@@ -1039,6 +1128,24 @@ async fn start_room_session(
                 ticker.tick().await;
                 probe_nonce = probe_nonce.wrapping_add(1);
                 let sent_ms = now_ms();
+
+                // If our home relay resolved/switched while in the room, broadcast our updated
+                // address to connected peers so PeerList forwards always carry a valid relay URL.
+                let updated_self_wire = if probe_nonce % 3 == 0 {
+                    if let Ok(cur_addr) = ep_stats.node_addr().await {
+                        let cur_relay = cur_addr.relay_url().map(|u| u.to_string());
+                        if cur_relay.is_some() && cur_relay != last_broadcast_relay {
+                            last_broadcast_relay = cur_relay;
+                            Some(node_addr_to_wire(&cur_addr))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
 
                 let (health_snapshot, new_bitrate) = {
                     let mut st = state_stats.write();
@@ -1051,6 +1158,11 @@ async fn start_room_session(
                             nonce: probe_nonce,
                             sent_ms,
                         });
+                        if let Some(ref self_wire) = updated_self_wire {
+                            let _ = peer
+                                .control_tx
+                                .send(ControlMessage::PeerList(vec![self_wire.clone()]));
+                        }
                         peer.tx_kbps = ((peer.tx_bytes_window as f64 * 8.0) / 2000.0) as u32;
                         peer.rx_kbps = ((peer.rx_bytes_window as f64 * 8.0) / 2000.0) as u32;
                         peer.tx_bytes_window = 0;
@@ -1363,7 +1475,15 @@ async fn handle_discrab_connection(
         .await
         .unwrap_or_else(|_| NodeAddr::new(endpoint.node_id()));
 
-    let (my_conn_id, replaced_existing, peer_list_for_new, notify_existing, local_stream_ids, health_snapshot) = {
+    let (
+        my_conn_id,
+        replaced_existing,
+        peer_list_for_new,
+        notify_existing,
+        local_stream_ids,
+        immediate_bitrate_bps,
+        health_snapshot,
+    ) = {
         let mut st = state_lock.write();
         // Deterministic simultaneous-open tie-breaker: both sides agree that the connection
         // initiated by the lexicographically smaller NodeId is canonical, preventing double-drops.
@@ -1377,10 +1497,13 @@ async fn handle_discrab_connection(
         let mut replaced = false;
 
         if let Some(existing) = st.peers.get(&peer_id) {
-            // Only replace an existing non-canonical connection during a true simultaneous-open
-            // race (<4s after connect). Never tear down an already-established healthy session.
-            let in_race_window = existing.connected_at.elapsed() < Duration::from_secs(4);
-            if is_canonical && !existing.is_canonical && in_race_window {
+            if should_replace_existing_connection(
+                is_canonical,
+                existing.is_canonical,
+                existing.connected_at.elapsed(),
+                existing.last_activity_at.elapsed(),
+                existing.conn.close_reason().is_some(),
+            ) {
                 old_conn_to_close = Some(existing.conn.clone());
                 replaced = true;
             } else {
@@ -1414,12 +1537,14 @@ async fn handle_discrab_connection(
             );
         }
 
+        let now = Instant::now();
         st.peers.insert(
             peer_id.clone(),
             ConnectedPeer {
                 conn_id: my_conn_id,
                 is_canonical,
-                connected_at: Instant::now(),
+                connected_at: now,
+                last_activity_at: now,
                 peer_id: peer_id.clone(),
                 nickname: remote_nickname.clone(),
                 conn: conn.clone(),
@@ -1437,6 +1562,8 @@ async fn handle_discrab_connection(
                 active_streams: remote_streams.clone(),
             },
         );
+        st.connected_peer_count
+            .store(st.peers.len(), Ordering::Relaxed);
         if let Some(g) = connecting_guard.as_mut() {
             g.disarm_locked(&mut st);
         }
@@ -1464,6 +1591,26 @@ async fn handle_discrab_connection(
             .collect();
 
         let local_stream_ids: Vec<u16> = st.local_streams.keys().copied().collect();
+        // Immediately rebalance target video bitrate for the new watcher count BEFORE requesting
+        // an IDR keyframe so adding a 3rd peer never spikes upload bandwidth and drops existing peers.
+        let immediate_bitrate_bps = if !local_stream_ids.is_empty() && !st.peers.is_empty() {
+            let max_rtt = st.peers.values().map(|p| p.rtt_ms).max().unwrap_or(30);
+            let max_loss = st
+                .peers
+                .values()
+                .map(|p| p.loss_pct)
+                .fold(0.0f32, f32::max);
+            let peer_count = st.peers.len();
+            let res = st.current_res;
+            let fps = st.current_fps;
+            Some(
+                st.anti_ping
+                    .compute_video_bitrate_kbps(res, fps, peer_count, max_rtt, max_loss)
+                    * 1000,
+            )
+        } else {
+            None
+        };
         let health_snapshot = st.snapshot_peer_health();
 
         (
@@ -1472,6 +1619,7 @@ async fn handle_discrab_connection(
             peer_list_for_new,
             notify_existing,
             local_stream_ids,
+            immediate_bitrate_bps,
             health_snapshot,
         )
     };
@@ -1492,6 +1640,9 @@ async fn handle_discrab_connection(
         });
     }
     let _ = event_tx.send(NetEvent::PeerHealthUpdated(health_snapshot));
+    if let Some(bitrate_bps) = immediate_bitrate_bps {
+        let _ = event_tx.send(NetEvent::TargetVideoBitrateChanged { bitrate_bps });
+    }
 
     // Request immediate IDR keyframes from any active remote streams so video renders instantly
     for desc in remote_streams {
@@ -1510,9 +1661,11 @@ async fn handle_discrab_connection(
         let _ = event_tx.send(NetEvent::KeyframeRequested { wire_stream_id });
     }
 
+    let (writer_err_tx, mut writer_err_rx) = oneshot::channel::<()>();
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = control_rx.recv().await {
             if write_control_frame(&mut send_stream, &msg).await.is_err() {
+                let _ = writer_err_tx.send(());
                 break;
             }
             if matches!(msg, ControlMessage::Goodbye) {
@@ -1565,6 +1718,7 @@ async fn handle_discrab_connection(
             let dgram_len = dgram.len() as u64;
             if let Some(peer) = dgram_state.write().peers.get_mut(&dgram_peer_id) {
                 peer.rx_bytes_window += dgram_len;
+                peer.last_activity_at = Instant::now();
             }
             if let Some(frame) = reassembler.push_datagram(&dgram) {
                 let _ = dgram_tx.send(NetEvent::MediaReceived(IncomingMediaPacket {
@@ -1617,6 +1771,7 @@ async fn handle_discrab_connection(
                     let rx_bytes = (UNI_MEDIA_HEADER_LEN + payload.len()) as u64;
                     if let Some(peer) = st.write().peers.get_mut(&pid) {
                         peer.rx_bytes_window += rx_bytes;
+                        peer.last_activity_at = Instant::now();
                     }
                     let _ = tx.send(NetEvent::MediaReceived(IncomingMediaPacket {
                         peer_id: pid.clone(),
@@ -1650,9 +1805,49 @@ async fn handle_discrab_connection(
         }
     });
 
+    let (liveness_tx, mut liveness_rx) = oneshot::channel::<()>();
+    let live_state = state_lock.clone();
+    let live_peer_id = peer_id.clone();
+    let liveness_task = tokio::spawn(async move {
+        let mut check = tokio::time::interval(Duration::from_secs(3));
+        loop {
+            check.tick().await;
+            let timed_out = live_state
+                .read()
+                .peers
+                .get(&live_peer_id)
+                .map(|p| {
+                    p.conn_id == my_conn_id
+                        && p.last_activity_at.elapsed() >= CONTROL_LIVENESS_TIMEOUT
+                })
+                .unwrap_or(true);
+            if timed_out {
+                let _ = liveness_tx.send(());
+                break;
+            }
+        }
+    });
+
     let mut received_goodbye = false;
     loop {
-        let msg = match read_control_frame_typed(&mut recv_stream).await {
+        let read_res = tokio::select! {
+            res = read_control_frame_typed(&mut recv_stream) => res,
+            _ = &mut writer_err_rx => {
+                info!("Control writer failed for {peer_id}; closing connection for clean reconnect");
+                conn.close(3u32.into(), b"control-write-failed");
+                break;
+            }
+            _ = &mut liveness_rx => {
+                warn!(
+                    "Control liveness timeout (>{}s) for {peer_id}; closing zombie connection",
+                    CONTROL_LIVENESS_TIMEOUT.as_secs()
+                );
+                conn.close(4u32.into(), b"liveness-timeout");
+                break;
+            }
+        };
+
+        let msg = match read_res {
             Ok(m) => m,
             Err(ControlReadError::Decode(err)) => {
                 warn!("Skipping undecodable control frame from {peer_id}: {err:#}");
@@ -1666,6 +1861,13 @@ async fn handle_discrab_connection(
                 break;
             }
         };
+
+        if let Some(peer) = state_lock.write().peers.get_mut(&peer_id) {
+            if peer.conn_id == my_conn_id {
+                peer.last_activity_at = Instant::now();
+            }
+        }
+
         match msg {
             ControlMessage::StreamAnnounce(desc) => {
                 let wire_id = desc.wire_stream_id;
@@ -1717,11 +1919,17 @@ async fn handle_discrab_connection(
             }
             ControlMessage::PongProbe { sent_ms, .. } => {
                 let rtt = now_ms().saturating_sub(sent_ms) as u32;
-                if let Some(peer) = state_lock.write().peers.get_mut(&peer_id) {
+                let mut st = state_lock.write();
+                if let Some(peer) = st.peers.get_mut(&peer_id) {
                     peer.rtt_ms = rtt;
+                }
+                if let Some(entry) = st.known_peers.get_mut(&peer_id) {
+                    entry.last_seen = Instant::now();
                 }
             }
             ControlMessage::PeerList(peers) => {
+                let mut enriched_forwards: Vec<(mpsc::UnboundedSender<ControlMessage>, KnownPeerWire)> =
+                    Vec::new();
                 for wire in peers {
                     let clean_direct = strip_loopback_strs(&wire.direct_addrs);
                     if let Some(addr) = parse_node_addr(
@@ -1730,19 +1938,42 @@ async fn handle_discrab_connection(
                         &clean_direct,
                     ) {
                         if addr.node_id == remote_node_id {
-                            // Update our stored address for this connected peer with their freshest relay/direct info
+                            // Update our stored address for this connected peer with their freshest relay/direct info.
+                            // If this enriches an initially empty/stale address (e.g. inbound 3rd peer),
+                            // forward it immediately to all other connected peers so the full mesh forms.
                             let mut st = state_lock.write();
+                            let mut forward_wire: Option<KnownPeerWire> = None;
                             if let Some(p) = st.peers.get_mut(&peer_id) {
+                                let improved = (p.known_addr.relay_url().is_none()
+                                    && addr.relay_url().is_some())
+                                    || (addr.relay_url().is_some()
+                                        && p.known_addr.relay_url() != addr.relay_url())
+                                    || (p.known_addr.direct_addresses().next().is_none()
+                                        && addr.direct_addresses().next().is_some());
                                 p.known_addr = merge_node_addr(&p.known_addr, &addr);
+                                if improved {
+                                    forward_wire = Some(node_addr_to_wire(&p.known_addr));
+                                }
                             }
                             if let Some(entry) = st.known_peers.get_mut(&peer_id) {
                                 entry.addr = merge_node_addr(&entry.addr, &addr);
                                 entry.last_seen = Instant::now();
                             }
+                            if let Some(fw) = forward_wire {
+                                for other in st.peers.values() {
+                                    if other.peer_id != peer_id {
+                                        enriched_forwards
+                                            .push((other.control_tx.clone(), fw.clone()));
+                                    }
+                                }
+                            }
                         } else if addr.node_id != endpoint.node_id() {
                             let _ = discovered_tx.send(addr);
                         }
                     }
+                }
+                for (other_tx, fw) in enriched_forwards {
+                    let _ = other_tx.send(ControlMessage::PeerList(vec![fw]));
                 }
             }
             ControlMessage::Goodbye => {
@@ -1753,6 +1984,7 @@ async fn handle_discrab_connection(
         }
     }
 
+    liveness_task.abort();
     writer_task.abort();
     video_writer_task.abort();
     dgram_task.abort();
@@ -1768,10 +2000,16 @@ async fn handle_discrab_connection(
             .unwrap_or(false);
         if is_active_conn {
             let rem = st.peers.remove(&peer_id);
+            st.connected_peer_count
+                .store(st.peers.len(), Ordering::Relaxed);
             if received_goodbye {
                 st.known_peers.remove(&peer_id);
             } else if let Some(entry) = st.known_peers.get_mut(&peer_id) {
-                entry.last_attempt = Some(Instant::now());
+                // Unexpected drop: refresh `last_seen` and clear backoff so the watchdog
+                // reconnects within <=3s instead of pruning a peer that was connected >5m.
+                entry.last_seen = Instant::now();
+                entry.fail_count = 0;
+                entry.last_attempt = None;
             }
             let health = st.snapshot_peer_health();
             (rem, Some(health))
@@ -1797,11 +2035,29 @@ async fn handle_discrab_connection(
     }
 }
 
+fn should_replace_existing_connection(
+    is_canonical: bool,
+    existing_is_canonical: bool,
+    connected_elapsed: Duration,
+    last_activity_elapsed: Duration,
+    existing_closing: bool,
+) -> bool {
+    if existing_closing || last_activity_elapsed >= HALF_OPEN_REPLACE_IDLE {
+        return true;
+    }
+    // Only replace an existing non-canonical connection during a true simultaneous-open
+    // race (<4s after connect). Never tear down an already-established healthy session.
+    let in_race_window = connected_elapsed < Duration::from_secs(4);
+    is_canonical && !existing_is_canonical && in_race_window
+}
+
 async fn perform_initiator_handshake(
     conn: &Connection,
     state_lock: &Arc<RwLock<ActiveRoomState>>,
 ) -> Result<(SendStream, RecvStream, String, Vec<StreamDescriptor>)> {
-    let (mut send, mut recv) = conn.open_bi().await?;
+    let (mut send, mut recv) = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.open_bi())
+        .await
+        .context("open_bi handshake timeout")??;
     let auth_msg = {
         let st = state_lock.read();
         let mut nonce = [0u8; 16];
@@ -1817,7 +2073,7 @@ async fn perform_initiator_handshake(
     };
     write_control_frame(&mut send, &auth_msg).await?;
 
-    let reply = tokio::time::timeout(Duration::from_secs(8), read_control_frame(&mut recv))
+    let reply = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_control_frame(&mut recv))
         .await
         .context("handshake timeout")??;
 
@@ -1840,8 +2096,10 @@ async fn perform_responder_handshake(
     remote_peer_id: &str,
     state_lock: &Arc<RwLock<ActiveRoomState>>,
 ) -> Result<(SendStream, RecvStream, String, Vec<StreamDescriptor>)> {
-    let (mut send, mut recv) = conn.accept_bi().await?;
-    let incoming = tokio::time::timeout(Duration::from_secs(8), read_control_frame(&mut recv))
+    let (mut send, mut recv) = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.accept_bi())
+        .await
+        .context("accept_bi handshake timeout")??;
+    let incoming = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_control_frame(&mut recv))
         .await
         .context("handshake timeout")??;
 
@@ -2057,4 +2315,45 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_replacement_protects_healthy_sessions_and_recovers_half_open_zombies() {
+        // Healthy established session (>4s old, recent activity) must NOT be torn down
+        assert!(!should_replace_existing_connection(
+            true,
+            false,
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+            false,
+        ));
+        // True simultaneous-open race (<4s, canonical replaces non-canonical)
+        assert!(should_replace_existing_connection(
+            true,
+            false,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            false,
+        ));
+        // Half-open zombie connection (>=8s silent) MUST be replaced by a live reconnecting peer
+        assert!(should_replace_existing_connection(
+            false,
+            true,
+            Duration::from_secs(600),
+            Duration::from_secs(9),
+            false,
+        ));
+        // Already-closing connection MUST be replaced immediately
+        assert!(should_replace_existing_connection(
+            false,
+            true,
+            Duration::from_secs(600),
+            Duration::from_secs(0),
+            true,
+        ));
+    }
 }

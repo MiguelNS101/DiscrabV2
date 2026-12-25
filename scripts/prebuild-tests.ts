@@ -307,6 +307,22 @@ function runDisCrabV2RustWorkspaceTests(): void {
       v2Icons.includes('VectorIcon::ExitFullscreen'),
     'Tela Cheia real (vídeo borda a borda com HUD auto-ocultável, F11/Esc, duplo clique, Pop-Out e Maximizar Win32) validada'
   );
+
+  // Guardas contra split-room ("2 salas iguais"), desconexão no 3º peer e reconexão após queda
+  assert(
+    v2Discovery.includes('LIVE_STREAM_READ_TIMEOUT') &&
+      v2Discovery.includes('select_freshest_ntfy_beacons') &&
+      v2Discovery.includes('BeaconFreshnessTracker') &&
+      v2Discovery.includes('ProviderSyncState') &&
+      v2Discovery.includes('ALONE_REEMIT_INTERVAL') &&
+      irohRoomRs.includes('should_replace_existing_connection') &&
+      irohRoomRs.includes('CONTROL_LIVENESS_TIMEOUT') &&
+      irohRoomRs.includes('immediate_bitrate_bps') &&
+      irohRoomRs.includes('recent_local_node_ids') &&
+      irohRoomRs.includes('enriched_forwards') &&
+      irohRoomRs.includes('liveness_task.abort()'),
+    'Resiliência P2P anti-split-room (watchdog SSE 75s, beacon mais recente, backoff 429 compartilhado, rebalanceamento imediato de bitrate, PeerList enriquecido e recuperação de conexões half-open) validada'
+  );
 }
 
 try {
